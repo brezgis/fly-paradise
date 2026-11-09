@@ -1,14 +1,19 @@
 /* interact.js — cursor presence, gentleness, petting, carrying, food dragging.
-   FP.createInteraction(renderer, camera, controls, world, fly) -> I
+   createInteraction(canvas, camera, controls, world, fly) -> I
    I.update(dt) refreshes I.io, consumed by fly.update. */
-window.FP = window.FP || {};
+import * as THREE from 'three';
 
-FP.createInteraction = function (renderer, camera, controls, world, fly) {
+const FLYING = new Set(['fly', 'land']);
+const OFF_GROUND = new Set(['fly', 'land', 'carried', 'hop']);
+
+export function createInteraction(canvas, camera, controls, world, fly) {
   const ray = new THREE.Raycaster();
   const ndc = new THREE.Vector2();
   const V = THREE.Vector3;
   const tmp = new V(), tmp2 = new V();
+  const curP = new V(), curQ = new THREE.Quaternion(), goalQ = new THREE.Quaternion();
   const plane = new THREE.Plane(new V(0, 1, 0), 0);
+  const speedPlane = new THREE.Plane(new V(0, 1, 0), 0);
 
   // invisible grab-sphere that travels with the fly
   const flyHit = new THREE.Mesh(
@@ -40,15 +45,16 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
   };
 
   const dotEl = document.getElementById('cursor-dot');
+  const ringCap = { maxY: 0 }, carryCap = { maxY: 0 }, groundCap = { maxY: 0 };
   let dotWanted = false, isTouch = false;
 
   let lastCursor = new V(), haveLast = false, speedSmooth = 0;
   let petHold = 0, holdTimer = -1, holdStart = { x: 0, y: 0 }, orbiting = false;
   let stroking = false;                             // touch: finger down near Mel
-  let lastEvt = null, lastMoveT = performance.now();
+  let lastMoveT = performance.now();
 
   function setNDC(e) {
-    const r = renderer.domElement.getBoundingClientRect();
+    const r = canvas.getBoundingClientRect();
     ndc.x = ((e.clientX - r.left) / r.width) * 2 - 1;
     ndc.y = -((e.clientY - r.top) / r.height) * 2 + 1;
   }
@@ -59,7 +65,8 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
     let ok = ray.ray.intersectPlane(plane, out);
     if (!ok) return false;
     for (let i = 0; i < 3; i++) {
-      plane.constant = -world.surfaceHeight(out.x, out.z, { maxY: world.groundHeight(out.x, out.z) + 1.6 });
+      groundCap.maxY = world.groundHeight(out.x, out.z) + 1.6;
+      plane.constant = -world.surfaceHeight(out.x, out.z, groundCap);
       if (!ray.ray.intersectPlane(plane, out)) break;
     }
     return true;
@@ -68,31 +75,37 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
   function refreshCursor(e, dt) {
     setNDC(e);
     ray.setFromCamera(ndc, camera);
+    // Hand speed is measured on a level plane through the moss under Mel. Measuring it on
+    // the draped surface made the cursor "jump" at every pillow, food or dish
+    // edge, which read as a swat: he bolted out of a gentle carry.
+    speedPlane.constant = -world.groundHeight(fly.root.position.x, fly.root.position.z);
+    if (ray.ray.intersectPlane(speedPlane, tmp2)) {
+      if (haveLast && dt > 0) {
+        const v = Math.min(40, tmp2.distanceTo(lastCursor) / Math.max(dt, 0.008));
+        speedSmooth += (v - speedSmooth) * (1 - Math.pow(0.65, Math.min(dt, 0.1) * 60));
+      }
+      lastCursor.copy(tmp2);
+      haveLast = true;
+    }
     const onGround = groundPoint(tmp);
     if (!onGround) { I.io.cursorOnGround = false; return; }
-    const r = Math.hypot(tmp.x, tmp.z);
-    I.io.cursorOnGround = r < 10.5;
-    if (haveLast && dt > 0) {
-      const d = tmp.distanceTo(lastCursor);
-      const v = Math.min(40, d / Math.max(dt, 0.008));
-      speedSmooth = THREE.MathUtils.lerp(speedSmooth, v, 0.35);
-    }
-    lastCursor.copy(tmp);
-    haveLast = true;
+    I.io.cursorOnGround = Math.hypot(tmp.x, tmp.z) < 10.5;
     I.io.cursorWorld.copy(tmp);
   }
 
-  const el = renderer.domElement;
+  const el = canvas;
 
   el.addEventListener('pointermove', (e) => {
-    lastEvt = e; I.pointerIn = true;
+    I.pointerIn = true;
     isTouch = e.pointerType === 'touch';
     if (dotEl && !isTouch) {
       dotEl.style.left = e.clientX + 'px';
       dotEl.style.top = e.clientY + 'px';
       dotWanted = true;
     }
-    const now = performance.now();
+    // event timestamps, not handler time: events queued behind a frame
+    // arrive back-to-back and would otherwise read as a lightning-fast swipe
+    const now = e.timeStamp || performance.now();
     const dt = (now - lastMoveT) / 1000;
     lastMoveT = now;
     if (orbiting) { speedSmooth = 0; haveLast = false; return; }
@@ -102,8 +115,9 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
       // carry plane floats above the terrain — and above the pillow, dish or
       // food under the cursor, so he is never dragged through them
       const cx = I.io.cursorWorld.x, cz = I.io.cursorWorld.z;
-      const y = Math.max(world.groundHeight(cx, cz) + 1.15,
-        world.surfaceHeight(cx, cz, { maxY: world.groundHeight(cx, cz) + 1.6 }) + 0.7);
+      const g = world.groundHeight(cx, cz);
+      carryCap.maxY = g + 1.6;
+      const y = Math.max(g + 1.15, world.surfaceHeight(cx, cz, carryCap) + 0.7);
       plane.constant = -y;
       if (ray.ray.intersectPlane(plane, tmp2)) {
         const r = Math.hypot(tmp2.x, tmp2.z);
@@ -120,21 +134,23 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
       const f = I.draggingFood;
       plane.constant = -f.dragY;
       if (ray.ray.intersectPlane(plane, tmp2)) {
-        f.mesh.position.x = tmp2.x + f.grabOffset.x;
-        f.mesh.position.z = tmp2.z + f.grabOffset.z;
-        world.settleFood(f, flyOnGround() ? fly.root.position : null);
+        // the pointer only moves the target; easeFood glides the food there
+        f.dragTarget.set(tmp2.x + f.grabOffset.x, 0, tmp2.z + f.grabOffset.z);
         const dFly = f.mesh.position.distanceTo(fly.root.position);
-        if (speedSmooth > 9 && dFly < 3) fly.stress += 0.35;
+        if (speedSmooth > 9 && dFly < 3) fly.stress += 0.35 * Math.min(dt, 0.05) * 60;   // per 60 Hz event
       }
     } else if (holdTimer >= 0) {
       // cancel the pickup if the pointer wanders before the hold completes
-      if (Math.hypot(e.clientX - holdStart.x, e.clientY - holdStart.y) > 26) holdTimer = -1;
+      // (a finger that keeps moving is stroking him, not asking to lift him)
+      if (Math.hypot(e.clientX - holdStart.x, e.clientY - holdStart.y) > (isTouch ? 10 : 26)) holdTimer = -1;
     }
   });
 
   el.addEventListener('pointerdown', (e) => {
-    lastEvt = e;
     isTouch = e.pointerType === 'touch';
+    // keep receiving moves / the release even if the pointer leaves the
+    // canvas mid-carry (previously Mel stayed stuck to an absent cursor)
+    if (e.isPrimary) { try { el.setPointerCapture(e.pointerId); } catch (err) { /* synthetic */ } }
     setNDC(e);
     ray.setFromCamera(ndc, camera);
     // the fly first
@@ -157,7 +173,7 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
         return;
       }
     }
-    if (hitFly && !['fly', 'land'].includes(fly.state)) {
+    if (hitFly && !FLYING.has(fly.state)) {
       controls.enabled = false;
       if (fly.state === 'nap') {                     // gentle wake
         fly.setState('idle');
@@ -171,7 +187,6 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
       return;
     }
     // then the food
-    const foodMeshes = world.foods.map(f => f.mesh);
     const hits = ray.intersectObjects(foodMeshes, false);
     if (hits.length) {
       const mesh = hits[0].object;
@@ -179,6 +194,8 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
       controls.enabled = false;
       f.dragY = hits[0].point.y;
       f.grabOffset = new V(mesh.position.x - hits[0].point.x, 0, mesh.position.z - hits[0].point.z);
+      f.dragTarget = new V(mesh.position.x, 0, mesh.position.z);
+      f.easing = true;
       I.draggingFood = f;
       return;
     }
@@ -192,14 +209,15 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
       I.io.carryTarget = null;
       fly.endCarry(p);
     }
-    if (I.draggingFood) { world.settleFood(I.draggingFood, flyOnGround() ? fly.root.position : null); I.draggingFood = null; }
+    I.draggingFood = null;                           // easeFood lets it glide to rest
     holdTimer = -1;
     orbiting = false;
     if (stroking) { stroking = false; I.pointerIn = false; haveLast = false; speedSmooth = 0; }
     controls.enabled = true;
   }
-  function flyOnGround() { return !['fly', 'land', 'carried', 'hop'].includes(fly.state); }
-  el.addEventListener('pointerup', release);
+  function flyOnGround() { return !OFF_GROUND.has(fly.state); }
+  const foodMeshes = world.foods.map(f => f.mesh);
+  el.addEventListener('pointerup', (e) => { if (e.isPrimary) release(); });
   el.addEventListener('pointercancel', release);
   el.addEventListener('pointerleave', () => {
     I.pointerIn = false; haveLast = false; speedSmooth = 0;
@@ -207,7 +225,27 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
     if (!I.carrying && !I.draggingFood) release();
   });
 
+  // Dragged food glides toward where it would settle under the pointer:
+  // position and tilt ease (frame-rate independent) instead of popping as the
+  // surface fit jumps over moss clumps and pebbles. After release it eases
+  // the rest of the way and stops.
+  function easeFood(f, dt) {
+    const m = f.mesh;
+    curP.copy(m.position); curQ.copy(m.quaternion);
+    m.position.x = f.dragTarget.x; m.position.z = f.dragTarget.z;
+    world.settleFood(f, flyOnGround() ? fly.root.position : null);      // the settled pose there
+    tmp.copy(m.position); goalQ.copy(m.quaternion);
+    const kxz = 1 - Math.exp(-dt * 20), ky = 1 - Math.exp(-dt * 12);
+    m.position.set(curP.x + (tmp.x - curP.x) * kxz, curP.y + (tmp.y - curP.y) * ky, curP.z + (tmp.z - curP.z) * kxz);
+    m.quaternion.copy(curQ).slerp(goalQ, ky);
+    if (I.draggingFood !== f && m.position.distanceToSquared(tmp) < 1e-6 && m.quaternion.angleTo(goalQ) < 1e-3) {
+      m.position.copy(tmp); m.quaternion.copy(goalQ);
+      f.easing = false;
+    }
+  }
+
   I.update = function (dt) {
+    for (const f of world.foods) if (f.easing) easeFood(f, dt);
     // finish a pickup hold
     if (holdTimer >= 0) {
       holdTimer += dt;
@@ -228,7 +266,8 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
     io.cursorDist = I.pointerIn && !orbiting ? io.cursorWorld.distanceTo(fly.root.position) : 99;
 
     // petting: close, slow, sustained, hands empty
-    const petZone = io.cursorDist < 2.3 && speedSmooth > 0.15 && speedSmooth < 3.6 &&
+    // (fingertips on a small, zoomed-out phone view read as faster hands)
+    const petZone = io.cursorDist < 2.3 && speedSmooth > 0.15 && speedSmooth < (isTouch ? 5 : 3.6) &&
       !I.carrying && !I.draggingFood && !orbiting && I.pointerIn;
     petHold = petZone ? petHold + dt : 0;
     io.petting = petHold > 0.4;
@@ -241,7 +280,8 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
     ringMesh.visible = ringDot.visible = ringMesh.material.opacity > 0.01;
     if (showRing) {
       const x = io.cursorWorld.x, z = io.cursorWorld.z;
-      const cap = { maxY: world.groundHeight(x, z) + 1.6 };   // moss-level props, never the glass rim
+      const cap = ringCap;
+      cap.maxY = world.groundHeight(x, z) + 1.6;              // moss-level props, never the glass rim
       const y = world.surfaceHeight(x, z, cap);
       const danger = speedSmooth > 6 && io.cursorDist < 5;
       const color = danger ? 0xc96a4a : io.petting ? 0xc98a2d : 0x8fae6d;
@@ -261,4 +301,4 @@ FP.createInteraction = function (renderer, camera, controls, world, fly) {
   };
 
   return I;
-};
+}

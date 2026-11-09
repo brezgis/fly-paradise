@@ -1,149 +1,188 @@
-/* brain.js — FlyWire-backed connectome hologram.
-   Anatomy: FAFB v783 representative neuron coordinates.
-   Activity: lightweight connectome-constrained model, not a neural recording. */
-window.FP = window.FP || {};
+/* brain.js — FlyWire-backed connectome hologram (loaded on demand).
+   Anatomy: FAFB v783 representative neuron coordinates (assets/brain.bin).
+   Glow: the activity model in activity.js, not a neural recording.
 
-FP.createBrain = function (scene, camera) {
-  const data = FP.FLYWIRE_BRAIN;
-  if (!data) throw new Error('FlyWire brain data did not load');
+   Draw cost: one instanced draw for all 139,255 neurons, one for the 20,830
+   strong connections, one for the glowing junctions of lit pathways and two
+   for the projection beam.
+   Per-region colour, size and opacity are uniform arrays indexed by each
+   neuron's region, so activity changes never touch the big buffers. */
+import * as THREE from 'three';
+import { CONNECTOME } from './connectome.js';
+import { spriteCloud, softDot } from './gfx.js';
+
+const { attribute, uniform, uniformArray, int, float, vec3, min, mix, smoothstep, positionLocal } = THREE.TSL;
+
+const REGIONS = {
+  optic:    { color: 0x6fd6ff, label: 'optic lobes' },
+  antennal: { color: 0xffd166, label: 'antennal + olfactory' },
+  mushroom: { color: 0xc79bff, label: 'mushroom bodies' },
+  cx:       { color: 0x7dffc4, label: 'central complex' },
+  sez:      { color: 0xff9e7a, label: 'gustatory (SEZ)' },
+  ammc:     { color: 0xffa8d4, label: 'mechanosensory (AMMC)' },
+  motor:    { color: 0x8fa8ff, label: 'ascending + descending' },
+  bg:       { color: 0x51688f, label: null },
+};
+const LABEL_OFFSETS = {
+  optic: [-125, -20], antennal: [-125, 42], mushroom: [5, -62],
+  cx: [8, -26], sez: [5, 58], ammc: [125, 38], motor: [125, -26],
+};
+
+let dataPromise = null;
+// Fetch (once) the packed neuron + edge buffers; safe to call early to prefetch.
+export function loadBrainData() {
+  if (!dataPromise) {
+    dataPromise = fetch(new URL('../assets/brain.bin', import.meta.url))
+      .then(r => { if (!r.ok) throw new Error(`brain.bin: HTTP ${r.status}`); return r.arrayBuffer(); });
+    dataPromise.catch(() => { dataPromise = null; });   // allow a retry later
+  }
+  return dataPromise;
+}
+
+export async function createBrain(scene, camera) {
+  const buf = await loadBrainData();
+  const data = CONNECTOME, order = data.region_order;
+  const N = data.neuron_count, E = data.strong_edge_count;
+  const bMin = data.bounds.min, bRange = data.bounds.range;
+  const neuronQ = new Uint16Array(buf, 0, N * 3);
+  const edgeQ = new Uint16Array(buf, N * 6, E * 6);
+  const edgeRegion = new Uint8Array(buf, N * 6 + E * 12, E);
+  const edgeWeight = new Uint8Array(buf, N * 6 + E * 12 + E, E);
+  const dq = (q, axis) => bMin[axis] + (q / 65535) * bRange[axis];
 
   const group = new THREE.Group();
   group.position.set(0, 12.8, 0);
+  group.scale.setScalar(1.18);
   group.visible = false;
   scene.add(group);
 
-  const REGIONS = {
-    optic:    { color: 0x6fd6ff, label: 'optic lobes' },
-    antennal: { color: 0xffd166, label: 'antennal + olfactory' },
-    mushroom: { color: 0xc79bff, label: 'mushroom bodies' },
-    cx:       { color: 0x7dffc4, label: 'central complex' },
-    sez:      { color: 0xff9e7a, label: 'gustatory (SEZ)' },
-    ammc:     { color: 0xffa8d4, label: 'mechanosensory (AMMC)' },
-    motor:    { color: 0x8fa8ff, label: 'ascending + descending' },
-    bg:       { color: 0x51688f, label: null },
+  // per-region uniforms: x = neuron opacity, y = neuron size, z = edge opacity
+  const colors = order.map(k => new THREE.Color(REGIONS[k].color));
+  const params = order.map(() => new THREE.Vector4());
+  const regionColor = uniformArray(colors, 'color');
+  const regionParams = uniformArray(params, 'vec4');
+
+  // neurons near the clipped bounds fade out, so the robust-bounds clamp
+  // doesn't draw a hard box around the brain
+  const edgeFade = (p) => {
+    const q = p.sub(vec3(...bMin)).div(vec3(...bRange));
+    const e = min(q, q.oneMinus());
+    return float(0.025).add(smoothstep(0, 0.15, min(e.x, min(e.y, e.z))).mul(0.975));
   };
-  const LABEL_OFFSETS = {
-    optic: [-125, -20], antennal: [-125, 42], mushroom: [5, -62],
-    cx: [8, -26], sez: [5, 58], ammc: [125, 38], motor: [125, -26],
-  };
-  const order = data.region_order;
-  const boundsMin = data.bounds.min;
-  const boundsRange = data.bounds.range;
 
-  function bytes(b64) {
-    const raw = atob(b64), out = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-    return out;
-  }
-  function positions(b64) {
-    const raw = bytes(b64);
-    const q = new Uint16Array(raw.buffer);
-    const out = new Float32Array(q.length);
-    for (let i = 0; i < q.length; i++) {
-      const axis = i % 3;
-      out[i] = boundsMin[axis] + (q[i] / 65535) * boundsRange[axis];
+  // ---- neurons: x, y, z, region ----
+  const neurons = new Float32Array(N * 4);
+  const anchors = {};
+  {
+    let i = 0;
+    for (let r = 0; r < order.length; r++) {
+      const count = data.regions[order[r]].count;
+      const anchor = new THREE.Vector3();
+      const stride = Math.max(1, Math.floor(count / 2000));
+      let samples = 0;
+      for (let k = 0; k < count; k++, i++) {
+        const x = dq(neuronQ[i * 3], 0), y = dq(neuronQ[i * 3 + 1], 1), z = dq(neuronQ[i * 3 + 2], 2);
+        neurons[i * 4] = x; neurons[i * 4 + 1] = y; neurons[i * 4 + 2] = z; neurons[i * 4 + 3] = r;
+        if (k % stride === 0) { anchor.x += x; anchor.y += y; anchor.z += z; samples++; }
+      }
+      anchor.divideScalar(Math.max(1, samples));
+      anchor.y += 0.35;
+      anchors[order[r]] = anchor;
     }
-    return out;
   }
-  function edgeFade(x, y, z) {
-    const values = [x, y, z];
-    let distance = 1;
-    for (let axis = 0; axis < 3; axis++) {
-      const q = (values[axis] - boundsMin[axis]) / boundsRange[axis];
-      distance = Math.min(distance, q, 1 - q);
-    }
-    const t = THREE.MathUtils.clamp(distance / 0.15, 0, 1);
-    return 0.025 + 0.975 * t * t * (3 - 2 * t);
+  // The hologram is light, not matter: it draws over the glass rim it floats
+  // through instead of being sliced in half by it.
+  const HOLO = { depthTest: false };
+  const cloud = spriteCloud(new THREE.InstancedBufferAttribute(neurons, 4), HOLO);
+  cloud.sprite.renderOrder = 10;
+  {
+    const region = int(cloud.node.w);
+    const p = regionParams.element(region);
+    cloud.material.colorNode = regionColor.element(region);
+    cloud.material.opacityNode = p.x.mul(edgeFade(cloud.node.xyz)).mul(softDot(1.4));
+    cloud.material.sizeNode = p.y;
   }
-  function fadeColors(pos) {
-    const color = new Float32Array(pos.length);
-    for (let i = 0; i < pos.length; i += 3) {
-      const f = edgeFade(pos[i], pos[i + 1], pos[i + 2]);
-      color[i] = color[i + 1] = color[i + 2] = f;
-    }
-    return color;
-  }
+  group.add(cloud.sprite);
 
-  const dot = (() => {
-    const c = document.createElement('canvas'); c.width = c.height = 32;
-    const g = c.getContext('2d');
-    const gr = g.createRadialGradient(16, 16, 1, 16, 16, 15);
-    gr.addColorStop(0, 'rgba(255,255,255,1)');
-    gr.addColorStop(0.38, 'rgba(255,255,255,.48)');
-    gr.addColorStop(1, 'rgba(255,255,255,0)');
-    g.fillStyle = gr; g.fillRect(0, 0, 32, 32);
-    return new THREE.CanvasTexture(c);
-  })();
-
-  const clouds = {}, anchors = {};
-  for (const key of order) {
-    const info = data.regions[key], reg = REGIONS[key];
-    const pos = positions(info.positions_u16_b64);
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(fadeColors(pos), 3));
-    const mat = new THREE.PointsMaterial({
-      color: reg.color, map: dot, size: key === 'bg' ? 0.045 : 0.065,
-      vertexColors: true, transparent: true, opacity: 0.24, depthWrite: false,
-      blending: THREE.AdditiveBlending, sizeAttenuation: true });
-    const cloud = new THREE.Points(geo, mat);
-    cloud.frustumCulled = false;
-    group.add(cloud);
-    clouds[key] = cloud;
-
-    const anchor = new THREE.Vector3();
-    const stride = Math.max(1, Math.floor(info.count / 2000));
-    let samples = 0;
-    for (let i = 0; i < info.count; i += stride) {
-      anchor.x += pos[i * 3]; anchor.y += pos[i * 3 + 1]; anchor.z += pos[i * 3 + 2];
-      samples++;
-    }
-    anchor.divideScalar(Math.max(1, samples));
-    anchor.y += 0.35;
-    anchors[key] = anchor;
-  }
-
-  // Strong measured edges are split by functional region so their glow can
-  // follow activity without rewriting a large color buffer every frame.
-  const allEdgePos = positions(data.strong_edges.positions_u16_b64);
-  const edgeRegion = bytes(data.strong_edges.regions_u8_b64);
-  const edgeWeight = bytes(data.strong_edges.weights_u8_b64);
+  // ---- strong measured connections, one LineSegments ----
+  const allEdgePos = new Float32Array(E * 6);
+  const edgeRegionVert = new Float32Array(E * 2);
   const regionEdgeIndices = order.map(() => []);
-  for (let i = 0; i < edgeRegion.length; i++) regionEdgeIndices[edgeRegion[i]].push(i);
-
-  const edgeLines = {};
-  for (let r = 0; r < order.length; r++) {
-    const key = order[r], indices = regionEdgeIndices[r];
-    const pos = new Float32Array(indices.length * 6);
-    for (let n = 0; n < indices.length; n++) {
-      const src = indices[n] * 6;
-      pos.set(allEdgePos.subarray(src, src + 6), n * 6);
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('color', new THREE.BufferAttribute(fadeColors(pos), 3));
-    const line = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
-      color: REGIONS[key].color, vertexColors: true,
-      transparent: true, opacity: key === 'bg' ? 0.025 : 0.055,
-      blending: THREE.AdditiveBlending, depthWrite: false }));
-    line.frustumCulled = false;
-    group.add(line);
-    edgeLines[key] = line;
+  for (let i = 0; i < E; i++) {
+    for (let k = 0; k < 6; k++) allEdgePos[i * 6 + k] = dq(edgeQ[i * 6 + k], k % 3);
+    edgeRegionVert[i * 2] = edgeRegionVert[i * 2 + 1] = edgeRegion[i];
+    regionEdgeIndices[edgeRegion[i]].push(i);
   }
+  const edgeGeo = new THREE.BufferGeometry();
+  edgeGeo.setAttribute('position', new THREE.BufferAttribute(allEdgePos, 3));
+  edgeGeo.setAttribute('region', new THREE.BufferAttribute(edgeRegionVert, 1));
+  const edgeGlow = new Float32Array(E * 2);                // per vertex, both ends of an edge equal
+  const edgeGlowAttr = new THREE.BufferAttribute(edgeGlow, 1).setUsage(THREE.DynamicDrawUsage);
+  edgeGeo.setAttribute('glow', edgeGlowAttr);
+  const glowFade = uniform(0);
+  const edgeMat = new THREE.LineBasicNodeMaterial({
+    transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending });
+  {
+    const region = int(attribute('region', 'float'));
+    const glow = attribute('glow', 'float');
+    edgeMat.colorNode = mix(regionColor.element(region), vec3(1), glow.mul(0.35));
+    edgeMat.opacityNode = regionParams.element(region).z.add(glow.mul(glowFade).mul(0.6)).mul(edgeFade(positionLocal));
+  }
+  const edges = new THREE.LineSegments(edgeGeo, edgeMat);
+  edges.frustumCulled = false;
+  edges.renderOrder = 10;
+  group.add(edges);
 
-  // Travelling sparks use the real strong-edge endpoints without allocating
-  // a Vector3 pair for every edge.
-  const SPARKS = 62;
-  const sparkGeo = new THREE.BufferGeometry();
-  const sparkPos = new Float32Array(SPARKS * 3);
-  sparkGeo.setAttribute('position', new THREE.BufferAttribute(sparkPos, 3));
-  const sparkPts = new THREE.Points(sparkGeo, new THREE.PointsMaterial({
-    color: 0xeaf6ff, map: dot, size: 0.16, transparent: true, opacity: 0.9,
-    depthWrite: false, blending: THREE.AdditiveBlending }));
-  group.add(sparkPts);
-  const sparks = Array.from({ length: SPARKS }, () => ({ edge: -1, t: 1 + Math.random() }));
+  // ---- lit pathways: real downstream subnetworks of the strong edges ----
+  // The strong edges are directed neuron-to-neuron pairs. A pathway starts at
+  // one edge in an active region and follows the edges its target neuron
+  // feeds, a few synapses deep. It lights in a quick wave, hop by hop, and
+  // fades; the neurons at its junctions glow softly while it is lit.
+  const nodeOf = new Map(), outEdges = [];
+  const edgeFrom = new Int32Array(E), edgeTo = new Int32Array(E);
+  const node = (q0, q1, q2) => {
+    const key = (q0 * 65536 + q1) * 65536 + q2;           // < 2^48, exact as a double
+    let id = nodeOf.get(key);
+    if (id === undefined) { id = outEdges.length; nodeOf.set(key, id); outEdges.push([]); }
+    return id;
+  };
+  for (let i = 0; i < E; i++) {
+    const q = i * 6;
+    edgeFrom[i] = node(edgeQ[q], edgeQ[q + 1], edgeQ[q + 2]);
+    edgeTo[i] = node(edgeQ[q + 3], edgeQ[q + 4], edgeQ[q + 5]);
+    outEdges[edgeFrom[i]].push(i);
+  }
+  for (const list of outEdges) list.sort((a, b) => edgeWeight[b] - edgeWeight[a]);
 
-  // Projection beam up from Mel, retained from the original visual design.
+  const HOPS = 4, FAN = 5, MAX_EDGES = 140, HOP_DELAY = 0.14, RISE = 0.12, HOLD = 0.35, DECAY = 1.4;
+  function pathway(seed) {               // [edge, hop] pairs, breadth-first downstream
+    const out = [[seed, 0]], seen = new Set([seed]);
+    for (let k = 0; k < out.length && out.length < MAX_EDGES; k++) {
+      const [e, hop] = out[k];
+      if (hop >= HOPS) continue;
+      const next = outEdges[edgeTo[e]];
+      for (let j = 0; j < Math.min(FAN, next.length) && out.length < MAX_EDGES; j++) {
+        if (!seen.has(next[j])) { seen.add(next[j]); out.push([next[j], hop + 1]); }
+      }
+    }
+    return out;
+  }
+  const lit = [];                         // { edges, born }
+  let litClock = 0, nextLight = 0.3;
+  const JUNCTIONS = 900;
+  const junctionAttr = new THREE.InstancedBufferAttribute(new Float32Array(JUNCTIONS * 4), 4);
+  junctionAttr.setUsage(THREE.DynamicDrawUsage);
+  const junctionBuf = junctionAttr.array;
+  const junctions = spriteCloud(junctionAttr, { dynamic: true, ...HOLO });
+  junctions.sprite.renderOrder = 11;
+  junctions.material.colorNode = vec3(0.9, 0.96, 1);
+  junctions.material.opacityNode = softDot(1.8).mul(junctions.node.w).mul(glowFade).mul(0.8);
+  junctions.material.sizeNode = float(0.075);
+  group.add(junctions.sprite);
+  const envelope = (age) => age < 0 ? 0 : age < RISE ? age / RISE : age < RISE + HOLD ? 1
+    : Math.max(0, 1 - (age - RISE - HOLD) / DECAY);
+
+  // ---- projection beam up from Mel ----
   const beamOuterMat = new THREE.MeshBasicMaterial({
     color: 0x9fd8ff, transparent: true, opacity: 0, side: THREE.DoubleSide,
     blending: THREE.AdditiveBlending, depthWrite: false });
@@ -156,121 +195,99 @@ FP.createBrain = function (scene, camera) {
   beam.visible = false;
   scene.add(beam);
 
+  // ---- region labels (DOM, so the text stays crisp) ----
   const labelEls = {};
   for (const [key, reg] of Object.entries(REGIONS)) {
     if (!reg.label) continue;
     const el = document.createElement('div');
+    el.className = 'region-label';
     el.textContent = reg.label;
-    el.style.cssText =
-      'position:fixed;z-index:5;pointer-events:none;font-family:var(--mono);' +
-      'font-size:9px;letter-spacing:.14em;text-transform:uppercase;white-space:nowrap;' +
-      'transform:translate(-50%,-120%);opacity:0;transition:opacity .5s ease;' +
-      `color:#${reg.color.toString(16).padStart(6, '0')};text-shadow:0 0 10px rgba(120,190,255,.6);`;
+    el.style.color = `#${reg.color.toString(16).padStart(6, '0')}`;
     document.body.appendChild(el);
     labelEls[key] = el;
   }
+  const labelList = Object.entries(labelEls);
 
-  const modeledActivity = {};
-  for (const key of order) modeledActivity[key] = key === 'bg' ? 0.16 : 0.08;
-  const B = {
-    visible: false, group, activity: modeledActivity,
-    provenance: `${data.dataset} · ${data.neuron_count.toLocaleString()} neurons`,
-  };
+  const B = { visible: false, group, ready: true };
   let fade = 0;
-  const tmp = new THREE.Vector3();
-  const beamDir = new THREE.Vector3();
-  const beamUp = new THREE.Vector3(0, 1, 0);
-  const beamTopOffset = new THREE.Vector3(0, -1.4, 0);
-  const desired = new Float32Array(order.length);
+  const tmp = new THREE.Vector3(), beamDir = new THREE.Vector3();
+  const beamUp = new THREE.Vector3(0, 1, 0), beamTopOffset = new THREE.Vector3(0, -1.4, 0);
+  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   B.setVisible = function (v) {
     B.visible = v;
     if (v) { group.visible = true; beam.visible = true; }
-    for (const el of Object.values(labelEls)) el.style.opacity = v ? 1 : 0;
   };
 
-  // The state machine supplies sensory/contextual drive. The published
-  // connection graph supplies cross-region propagation. These values bias
-  // behavior; they are explicitly not claimed as measured firing rates.
-  B.step = function (dt, fly, io) {
-    const authored = fly.activity || {};
-    const nearMotion = io ? Math.min(1, io.cursorSpeed / 10) * Math.max(0, 1 - io.cursorDist / 7) : 0;
-    for (let i = 0; i < order.length; i++) {
-      const key = order[i];
-      desired[i] = key === 'bg' ? 0.12 : (authored[key] || 0.05) * 0.72;
-    }
-    desired[order.indexOf('optic')] += nearMotion * 0.65;
-    desired[order.indexOf('ammc')] += io && io.petting ? 0.65 : 0;
-    desired[order.indexOf('sez')] += fly.state === 'eat' || fly.state === 'drink' ? 0.75 : 0;
-
-    const matrix = data.region_matrix;
-    for (let i = 0; i < order.length; i++) {
-      const source = authored[order[i]] || modeledActivity[order[i]] || 0;
-      for (let j = 0; j < order.length; j++) desired[j] += source * matrix[i * order.length + j] * 0.22;
-    }
-    for (let i = 0; i < order.length; i++) {
-      const key = order[i], target = Math.min(1, desired[i]);
-      modeledActivity[key] = THREE.MathUtils.lerp(modeledActivity[key], target, Math.min(1, dt * 5));
-    }
-    return {
-      activity: modeledActivity,
-      escape: Math.min(1, nearMotion * 0.72 + modeledActivity.optic * 0.22 + modeledActivity.motor * 0.08),
-      groom: Math.min(1, modeledActivity.ammc * 0.65 + (io && io.petting ? 0.2 : 0)),
-      feed: Math.min(1, modeledActivity.sez * 0.55 + modeledActivity.antennal * 0.2),
-      locomotion: Math.min(1, modeledActivity.cx * 0.5 + modeledActivity.motor * 0.5),
-    };
+  // Warm every pipeline the hologram needs without drawing it, so the first
+  // press of N doesn't stall on shader compilation.
+  B.warm = async function (renderer) {
+    if (B.visible) return;
+    group.visible = beam.visible = true;
+    try { await renderer.compileAsync(group, camera, scene); await renderer.compileAsync(beam, camera, scene); }
+    finally { if (!B.visible) group.visible = beam.visible = false; }
   };
 
-  const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-  B.update = function (dt, t, activity, flyHead) {
-    activity = activity || modeledActivity;
-    fade = THREE.MathUtils.lerp(fade, B.visible ? 1 : 0, Math.min(1, dt * 2.5));
+  B.update = function (dt, t, activity, flyHead, width, height) {
+    fade += ((B.visible ? 1 : 0) - fade) * Math.min(1, dt * 2.5);
     if (fade < 0.01 && !B.visible) {
-      if (group.visible) for (const el of Object.values(labelEls)) el.style.opacity = 0;
-      group.visible = false; beam.visible = false; return;
+      if (group.visible) {
+        group.visible = beam.visible = false;
+        for (const [, el] of labelList) el.style.opacity = 0;
+          }
+      return;
     }
     if (!reduceMotion) group.rotation.y = Math.sin(t * 0.12) * 0.34;
-    group.scale.setScalar(1.18);
 
-    for (const key of order) {
-      const cloud = clouds[key], act = key === 'bg' ? 0.16 : (activity[key] || 0.08);
+    for (let i = 0; i < order.length; i++) {
+      const key = order[i], bg = key === 'bg';
+      const act = bg ? 0.16 : (activity[key] || 0.08);
       const pulse = 1 + Math.sin(t * (5 + act * 5) + key.length) * 0.1 * act;
-      cloud.material.opacity = fade * (key === 'bg' ? 0.018 : 0.025 + act * 0.14) * pulse;
-      cloud.material.size = (key === 'bg' ? 0.032 : 0.038 + act * 0.035) * pulse;
-      edgeLines[key].material.opacity = fade * (key === 'bg' ? 0.006 : 0.009 + act * 0.045);
+      params[i].set(
+        fade * (bg ? 0.07 : 0.1 + act * 0.45) * pulse,
+        (bg ? 0.034 : 0.04 + act * 0.035) * pulse,
+        fade * (bg ? 0.006 : 0.009 + act * 0.045), 0);
     }
 
-    let visibleSparks = 0;
-    for (const spark of sparks) {
-      spark.t += dt * 1.7;
-      if (spark.t >= 1) {
-        spark.edge = -1;
-        for (let tries = 0; tries < 8; tries++) {
-          const region = (Math.random() * order.length) | 0;
-          const candidates = regionEdgeIndices[region];
-          if (!candidates.length || Math.random() > (activity[order[region]] || 0.05)) continue;
-          const candidate = candidates[(Math.random() * candidates.length) | 0];
-          if (Math.random() > edgeWeight[candidate] / 255) continue;
-          spark.edge = candidate;
-          spark.t = 0;
-          break;
+    // light new pathways from busy regions, more often when the brain is busier
+    litClock += dt;
+    if (litClock >= nextLight && lit.length < 7) {
+      for (let tries = 0; tries < 10; tries++) {
+        const region = (Math.random() * order.length) | 0;
+        const candidates = regionEdgeIndices[region];
+        if (!candidates.length || Math.random() > (activity[order[region]] || 0.05)) continue;
+        const seed = candidates[(Math.random() * candidates.length) | 0];
+        if (Math.random() > edgeWeight[seed] / 255 || !outEdges[edgeTo[seed]].length) continue;
+        lit.push({ edges: pathway(seed), born: litClock });
+        break;
+      }
+      let busy = 0;
+      for (const key of order) busy += activity[key] || 0;
+      nextLight = litClock + (0.5 + Math.random() * 0.9) / Math.max(0.4, busy / order.length * 4);
+    }
+    edgeGlow.fill(0);
+    let nj = 0;
+    for (let i = lit.length - 1; i >= 0; i--) {
+      const { edges, born } = lit[i];
+      const age = litClock - born;
+      if (age > HOPS * HOP_DELAY + RISE + HOLD + DECAY) { lit.splice(i, 1); continue; }
+      for (const [e, hop] of edges) {
+        const g = envelope(age - hop * HOP_DELAY);
+        if (g <= 0) continue;
+        if (g > edgeGlow[e * 2]) edgeGlow[e * 2] = edgeGlow[e * 2 + 1] = g;
+        if (nj < JUNCTIONS) {             // glow at the downstream neuron of each lit edge
+          const at = e * 6 + 3, o = nj * 4;
+          junctionBuf[o] = allEdgePos[at]; junctionBuf[o + 1] = allEdgePos[at + 1];
+          junctionBuf[o + 2] = allEdgePos[at + 2]; junctionBuf[o + 3] = g;
+          nj++;
         }
       }
-      if (spark.edge >= 0 && spark.t < 1) {
-        const at = spark.edge * 6;
-        const ease = spark.t * spark.t * (3 - 2 * spark.t);
-        sparkPos[visibleSparks * 3] = allEdgePos[at] + (allEdgePos[at + 3] - allEdgePos[at]) * ease;
-        sparkPos[visibleSparks * 3 + 1] = allEdgePos[at + 1] + (allEdgePos[at + 4] - allEdgePos[at + 1]) * ease;
-        sparkPos[visibleSparks * 3 + 2] = allEdgePos[at + 2] + (allEdgePos[at + 5] - allEdgePos[at + 2]) * ease;
-        visibleSparks++;
-      }
     }
-    for (let i = visibleSparks; i < SPARKS; i++) {
-      sparkPos[i * 3] = 0; sparkPos[i * 3 + 1] = -999; sparkPos[i * 3 + 2] = 0;
-    }
-    sparkGeo.attributes.position.needsUpdate = true;
-    sparkPts.material.opacity = fade * 0.82;
+    edgeGlowAttr.needsUpdate = true;
+    junctions.sprite.count = Math.max(1, nj);
+    if (!nj) junctionBuf[3] = 0;
+    junctionAttr.needsUpdate = true;
+    glowFade.value = fade;
 
     if (flyHead) {
       const top = tmp.copy(group.position).add(beamTopOffset);
@@ -284,17 +301,16 @@ FP.createBrain = function (scene, camera) {
     }
 
     group.updateMatrixWorld(true);
-    if (B.visible || fade > 0.05) {
-      for (const [key, el] of Object.entries(labelEls)) {
-        tmp.copy(anchors[key]).applyMatrix4(group.matrixWorld).project(camera);
-        if (tmp.z > 1) { el.style.opacity = 0; continue; }
-        el.style.opacity = fade * (0.3 + (activity[key] || 0) * 0.7);
-        const offset = LABEL_OFFSETS[key] || [0, 0];
-        el.style.left = ((tmp.x * 0.5 + 0.5) * window.innerWidth + offset[0]) + 'px';
-        el.style.top = ((-tmp.y * 0.5 + 0.5) * window.innerHeight + offset[1]) + 'px';
-      }
+    for (const [key, el] of labelList) {
+      tmp.copy(anchors[key]).applyMatrix4(group.matrixWorld).project(camera);
+      if (tmp.z > 1) { el.style.opacity = 0; continue; }
+      const offset = LABEL_OFFSETS[key];
+      el.style.opacity = (fade * (0.3 + (activity[key] || 0) * 0.7)).toFixed(3);
+      // whole pixels keep the 9px labels sharp
+      el.style.transform = `translate(${Math.round((tmp.x * 0.5 + 0.5) * width + offset[0])}px,` +
+        `${Math.round((-tmp.y * 0.5 + 0.5) * height + offset[1])}px) translate(-50%,-120%)`;
     }
   };
 
   return B;
-};
+}

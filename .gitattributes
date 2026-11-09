@@ -1,3 +1,5 @@
 js/flymodel.data.js linguist-generated=true
 vendor/* linguist-vendored
 dist/* linguist-generated=true
+js/connectome.js linguist-generated=true
+assets/*.bin binary linguist-generated=true

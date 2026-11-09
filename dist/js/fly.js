@@ -1,10 +1,21 @@
 /* fly.js — Mel: NeuroMechFly body, procedural tripod gait, needs & moods.
-   FP.createFly(scene, world) -> fly object. Update with fly.update(dt, t, io)
+   createFly(scene, world) -> fly object. Update with fly.update(dt, t, io)
    where io comes from the interaction layer (cursor, petting, carrying). */
-window.FP = window.FP || {};
+import * as THREE from 'three';
+import { FLY_MODEL as M } from './flymodel.data.js';
+import { flags } from './flags.js';
+import { canvasTexture } from './gfx.js';
 
-FP.createFly = function (scene, world) {
-  const M = FP.FLY_MODEL;
+const { attribute } = THREE.TSL;
+const AXIS_X = new THREE.Vector3(1, 0, 0), AXIS_Y = new THREE.Vector3(0, 1, 0), AXIS_Z = new THREE.Vector3(0, 0, 1);
+const AIRBORNE = new Set(['fly', 'land', 'carried', 'hop']);
+const CARRYABLE = new Set(['idle', 'wander', 'groom', 'pet', 'eat', 'drink']);
+const PETTABLE = new Set(['idle', 'wander', 'groom']);
+const ANTENNAE = [['antenna_l', 1], ['antenna_r', -1]];
+const WINGS = [['wing_l', 1], ['wing_r', -1]];
+const HALTERES = [['haltere_l', 1], ['haltere_r', -1]];
+
+export function createFly(scene, world) {
   const SCALE = 2.05;                        // model length 1.0 -> world units (storybook scale)
   const V = THREE.Vector3, Q = THREE.Quaternion;
   const tmpA = new V(), tmpB = new V(), tmpC = new V(), tmpD = new V();
@@ -31,47 +42,32 @@ FP.createFly = function (scene, world) {
     return geo;
   }
 
-  // abdomen stripes as vertex colors (STLs have no UVs)
-  function stripeAbdomen(geo) {
+  // abdomen stripes as vertex colours (STLs have no UVs)
+  function stripeAbdomen(geo, colors, offset) {
     const pos = geo.attributes.position;
-    const box = new THREE.Box3().setFromBufferAttribute(pos);
+    geo.computeBoundingBox();
+    const box = geo.boundingBox;
     const span = Math.max(1e-6, box.max.z - box.min.z);
     const base = new THREE.Color(0xb08948), dark = new THREE.Color(0x4a3416);
-    const colors = new Float32Array(pos.count * 3);
     const c = new THREE.Color();
     for (let i = 0; i < pos.count; i++) {
       const t = 1 - (pos.getZ(i) - box.min.z) / span;      // 0 front -> 1 tip
       const band = Math.pow(Math.max(0, Math.sin(t * Math.PI * 5.2 - 0.9)), 3) * Math.min(1, t * 2.2);
       const tip = Math.max(0, (t - 0.82) * 5.5);
       c.copy(base).lerp(dark, Math.min(1, band * 0.85 + tip));
-      colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+      c.toArray(colors, (offset + i) * 3);
     }
-    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   }
 
-  const MATS = {
-    cuticle: new THREE.MeshStandardMaterial({ color: 0x8a5a2f, roughness: 0.52, metalness: 0.05 }),
-    abdomen: new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.05 }),
-    eye: new THREE.MeshStandardMaterial({ color: 0x611007, roughness: 0.3, metalness: 0.08, emissive: 0x160302 }),
-    leg: new THREE.MeshStandardMaterial({ color: 0x6b4823, roughness: 0.6 }),
-    antenna: new THREE.MeshStandardMaterial({ color: 0x5c3d1e, roughness: 0.6 }),
-    proboscis: new THREE.MeshStandardMaterial({ color: 0x9c6f42, roughness: 0.55 }),
-    haltere: new THREE.MeshStandardMaterial({ color: 0xb99459, roughness: 0.5 }),
-    wing: new THREE.MeshPhysicalMaterial({
-      color: 0xdfe9f2, transparent: true, opacity: 0.32, roughness: 0.18,
-      metalness: 0, iridescence: 0.85, iridescenceIOR: 1.35,
-      side: THREE.DoubleSide, depthWrite: false }),
-  };
-  function materialFor(name) {
-    if (name.startsWith('eye')) return MATS.eye;
-    if (name.startsWith('wing')) return MATS.wing;
-    if (name.startsWith('leg')) return MATS.leg;
-    if (name.startsWith('antenna')) return MATS.antenna;
-    if (name === 'proboscis') return MATS.proboscis;
-    if (name.startsWith('haltere')) return MATS.haltere;
-    if (name === 'abdomen') return MATS.abdomen;
-    return MATS.cuticle;
-  }
+  // Every rigid body part is a bone of ONE skinned mesh (plus one for the
+  // translucent wings), so the 36-part NeuroMechFly body costs two draw calls
+  // instead of 36 (and two shadow draws instead of 36).
+  const PART_STYLE = (name) =>
+    name.startsWith('eye') ? [0x611007, 0.3] :
+    name.startsWith('leg') ? [0x6b4823, 0.6] :
+    name.startsWith('antenna') ? [0x5c3d1e, 0.6] :
+    name === 'proboscis' ? [0x9c6f42, 0.55] :
+    name.startsWith('haltere') ? [0xb99459, 0.5] : [0x8a5a2f, 0.52];
 
   const root = new THREE.Group();            // on the ground, yaw only
   root.scale.setScalar(SCALE);
@@ -79,41 +75,89 @@ FP.createFly = function (scene, world) {
   root.add(body);
   scene.add(root);
 
-  const parts = {};
+  const parts = {}, partGeo = {}, bones = [];
   for (const p of M.parts) {
-    const g = decodeGeometry(p);
-    if (p.name === 'abdomen') stripeAbdomen(g);
-    const mesh = new THREE.Mesh(g, materialFor(p.name));
-    mesh.castShadow = true;
+    partGeo[p.name] = decodeGeometry(p);
     const grp = new THREE.Group();
     grp.position.fromArray(p.pos);
     grp.quaternion.set(p.quat[1], p.quat[2], p.quat[3], p.quat[0]);
-    grp.add(mesh);
     if (p.name.startsWith('wing')) {
       // the CT rest pose already folds the wings back — just tuck the tips
       // slightly toward the midline so they overlap like a resting fly's
       const side = p.name.endsWith('_l') ? 1 : -1;
-      grp.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), side * 0.2));
+      grp.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(AXIS_Y, side * 0.2));
     }
     grp.userData.rest = grp.quaternion.clone();
     parts[p.name] = grp;
+    bones.push(grp);
     (p.parent ? parts[p.parent] : body).add(grp);
   }
+
+  function skinnedPart(names, material) {
+    let nv = 0, ni = 0;
+    for (const n of names) { nv += partGeo[n].attributes.position.count; ni += partGeo[n].index.count; }
+    const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), col = new Float32Array(nv * 3);
+    const rough = new Float32Array(nv), skinIndex = new Uint16Array(nv * 4), skinWeight = new Float32Array(nv * 4);
+    const index = new Uint16Array(ni);
+    const c = new THREE.Color();
+    let v = 0, i = 0;
+    for (const n of names) {
+      const g = partGeo[n], count = g.attributes.position.count, bone = bones.indexOf(parts[n]);
+      pos.set(g.attributes.position.array, v * 3);
+      nor.set(g.attributes.normal.array, v * 3);
+      const [hex, r] = PART_STYLE(n);
+      c.setHex(hex);
+      for (let k = 0; k < count; k++) {
+        c.toArray(col, (v + k) * 3);
+        rough[v + k] = r;
+        skinIndex[(v + k) * 4] = bone;
+        skinWeight[(v + k) * 4] = 1;
+      }
+      if (n === 'abdomen') stripeAbdomen(g, col, v);
+      for (let k = 0; k < g.index.count; k++) index[i++] = g.index.array[k] + v;
+      v += count;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+    geo.setAttribute('roughness', new THREE.BufferAttribute(rough, 1));
+    geo.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(skinIndex, 4));
+    geo.setAttribute('skinWeight', new THREE.BufferAttribute(skinWeight, 4));
+    geo.setIndex(new THREE.BufferAttribute(index, 1));
+    const mesh = new THREE.SkinnedMesh(geo, material);
+    // vertices are in each part's own frame: identity bind + bone inverses
+    mesh.bind(skeleton, new THREE.Matrix4());
+    mesh.castShadow = true;
+    mesh.frustumCulled = false;                // bounds follow the bones, not the bind pose
+    scene.add(mesh);
+    return mesh;
+  }
+  const skeleton = new THREE.Skeleton(bones, bones.map(() => new THREE.Matrix4()));
+  const cuticle = new THREE.MeshStandardNodeMaterial({ vertexColors: true, metalness: 0.05 });
+  cuticle.roughnessNode = attribute('roughness', 'float');
+  const wingMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdfe9f2, transparent: true, opacity: 0.32, roughness: 0.18,
+    metalness: 0, iridescence: 0.85, iridescenceIOR: 1.35,
+    side: THREE.DoubleSide, depthWrite: false });
+  const allNames = M.parts.map(p => p.name);
+  skinnedPart(allNames.filter(n => !n.startsWith('wing')), cuticle);
+  skinnedPart(allNames.filter(n => n.startsWith('wing')), wingMat).renderOrder = 1;
 
   // soft blob shadow that grounds him (the sun shadow is too coarse at fly scale).
   // It is a small grid draped over whatever is underneath, so it no longer
   // cuts into slopes, pillows or food.
   const blobShadow = (() => {
-    const c = document.createElement('canvas'); c.width = c.height = 64;
-    const g = c.getContext('2d');
-    const gr = g.createRadialGradient(32, 32, 2, 32, 32, 31);
-    gr.addColorStop(0, 'rgba(30,34,18,0.5)'); gr.addColorStop(1, 'rgba(30,34,18,0)');
-    g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    const tex = canvasTexture(64, 64, (g) => {
+      const gr = g.createRadialGradient(32, 32, 2, 32, 32, 31);
+      gr.addColorStop(0, 'rgba(30,34,18,0.5)'); gr.addColorStop(1, 'rgba(30,34,18,0)');
+      g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    });
     const geo = new THREE.PlaneGeometry(1.9, 2.3, 8, 8);
     geo.rotateX(-Math.PI / 2);
     geo.translate(0, 0, -0.45);                  // centred under the whole body, not the thorax
     const m = new THREE.Mesh(geo,
-      new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false }));
+      new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false }));
     m.renderOrder = 1;
     scene.add(m);
     return m;
@@ -123,8 +167,9 @@ FP.createFly = function (scene, world) {
   const blurMat = new THREE.MeshBasicMaterial({
     color: 0xf2ecdc, transparent: true, opacity: 0, side: THREE.DoubleSide,
     depthWrite: false, blending: THREE.AdditiveBlending });
+  const blurGeo = new THREE.CircleGeometry(0.34, 20);
   const blurs = [1, -1].map(side => {
-    const b = new THREE.Mesh(new THREE.CircleGeometry(0.34, 20), blurMat.clone());
+    const b = new THREE.Mesh(blurGeo, blurMat);
     b.scale.set(1, 0.62, 1);
     b.position.set(side * 0.3, 0.16, -0.18);
     b.rotation.set(-1.1, 0, side * 0.5);
@@ -255,11 +300,12 @@ FP.createFly = function (scene, world) {
   }
 
   const qA = new Q(), qB = new Q(), qC = new Q();
-  function aimLocal(part, parentWorldQ, dir) {
-    qA.setFromUnitVectors(DOWN, dir);                       // world orientation
-    qB.copy(parentWorldQ).invert();
-    part.quaternion.copy(qB.multiply(qA));
-    return qA.clone();
+  const chainQ = [new Q(), new Q(), new Q(), new Q()];
+  // orient `part` so its -Y axis points along `dir`; returns its world rotation
+  function aimLocal(part, parentWorldQ, dir, out) {
+    out.setFromUnitVectors(DOWN, dir);
+    part.quaternion.copy(qB.copy(parentWorldQ).invert().multiply(out));
+    return out;
   }
 
   const knee0 = new V(), ankle = new V(), ankle2 = new V(), knee = new V(), AB = new V();
@@ -314,10 +360,10 @@ FP.createFly = function (scene, world) {
     }
     // orient the chain
     const bodyQ = body.quaternion;
-    let pq = aimLocal(leg.parts[0], bodyQ, coxaDir);
-    pq = aimLocal(leg.parts[1], pq, tmpC.copy(knee).sub(knee0).normalize());
-    pq = aimLocal(leg.parts[2], pq, tmpC.copy(ankle2).sub(knee).normalize());
-    aimLocal(leg.parts[3], pq, tipDir);
+    let pq = aimLocal(leg.parts[0], bodyQ, coxaDir, chainQ[0]);
+    pq = aimLocal(leg.parts[1], pq, tmpC.copy(knee).sub(knee0).normalize(), chainQ[1]);
+    pq = aimLocal(leg.parts[2], pq, tmpC.copy(ankle2).sub(knee).normalize(), chainQ[2]);
+    aimLocal(leg.parts[3], pq, tipDir, chainQ[3]);
   }
 
   // Ventral sample points (lower halves of body, head, eyes, proboscis). Each
@@ -325,7 +371,7 @@ FP.createFly = function (scene, world) {
   // surface — napping on the pillow, eating at food, stepping over pebbles.
   const clearancePts = [];
   for (const name of ['thorax', 'abdomen', 'head', 'eye_l', 'eye_r', 'proboscis']) {
-    const g = parts[name].children[0].geometry, pos = g.attributes.position;
+    const pos = partGeo[name].attributes.position;
     const box = new THREE.Box3().setFromBufferAttribute(pos);
     const midY = (box.min.y + box.max.y) / 2;
     const cand = [];
@@ -334,7 +380,7 @@ FP.createFly = function (scene, world) {
     const step = Math.max(1, Math.floor(cand.length / want));
     for (let k = 0; k < cand.length; k += step) {
       const i = cand[k];
-      clearancePts.push({ part: parts[name].children[0], p: new V(pos.getX(i), pos.getY(i), pos.getZ(i)) });
+      clearancePts.push({ part: parts[name], p: new V(pos.getX(i), pos.getY(i), pos.getZ(i)) });
     }
   }
   const cw = new V();
@@ -352,12 +398,7 @@ FP.createFly = function (scene, world) {
   }
 
   // ---------- particles (hearts, zzz) ----------
-  function spriteTexture(draw) {
-    const c = document.createElement('canvas'); c.width = c.height = 64;
-    draw(c.getContext('2d'));
-    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
-    return t;
-  }
+  const spriteTexture = (draw) => canvasTexture(64, 64, draw);
   const heartTex = spriteTexture(g => {
     g.translate(32, 30); g.scale(1.15, 1.15);
     g.fillStyle = '#e2705f';
@@ -370,20 +411,28 @@ FP.createFly = function (scene, world) {
     g.fillStyle = 'rgba(255,235,225,0.75)';
     g.beginPath(); g.ellipse(-7, -6, 4, 3, -0.6, 0, 6.3); g.fill();
   });
-  const zTex = spriteTexture(g => {
+  // painted on first nap, by which time the web font has arrived
+  let zTex = null;
+  const zTexture = () => zTex || (zTex = spriteTexture(g => {
     g.font = '700 44px "Space Mono", monospace';
     g.textAlign = 'center'; g.textBaseline = 'middle';
     g.fillStyle = '#8f9cc0';
     g.fillText('z', 32, 34);
-  });
-  const sparkles = [];
+  }));
+  // hearts and z's are recycled rather than building a material per sprite
+  // (a fresh node material costs a shader-graph build each time)
+  const sparkles = [], sparklePool = [];
   function spawnSprite(tex, wp, opts) {
-    const s = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: tex, transparent: true, opacity: 1, depthWrite: false }));
-    s.position.copy(wp);
-    s.scale.setScalar(opts.size || 0.5);
-    scene.add(s);
-    sparkles.push(Object.assign({ mesh: s, age: 0, life: 1.6, rise: 1.1, sway: 0.3, phase: Math.random() * 6 }, opts));
+    const sp = sparklePool.pop() || { mesh: new THREE.Sprite(new THREE.SpriteMaterial({
+      transparent: true, opacity: 1, depthWrite: false })) };
+    sp.mesh.material.map = tex;
+    sp.mesh.material.opacity = 0;
+    sp.mesh.position.copy(wp);
+    sp.mesh.scale.setScalar(opts.size || 0.5);
+    sp.mesh.visible = true;
+    if (!sp.mesh.parent) scene.add(sp.mesh);
+    Object.assign(sp, { age: 0, life: 1.6, rise: 1.1, sway: 0.3, phase: Math.random() * 6 }, opts);
+    sparkles.push(sp);
   }
 
   // ---------- the fly object ----------
@@ -442,8 +491,11 @@ FP.createFly = function (scene, world) {
 
   // flower stems are the only props not covered by the surface query, so
   // they are the columns a flying or carried fly must steer around
+  const columns = [];
   function columnsAt(y, extra) {
-    return world.obstacles.filter(o => o.kind === 'flower' && y < o.top + extra);
+    columns.length = 0;
+    for (const o of world.obstacles) if (o.kind === 'flower' && y < o.top + extra) columns.push(o);
+    return columns;
   }
   function pickWaypoint() {
     for (let guard = 0; guard < 30; guard++) {
@@ -478,8 +530,7 @@ FP.createFly = function (scene, world) {
       setState('fly');
     }
   };
-  fly.canCarry = () => fly.trust > 0.45 &&
-    ['idle', 'wander', 'groom', 'pet', 'eat', 'drink'].includes(fly.state);
+  fly.canCarry = () => fly.trust > 0.45 && CARRYABLE.has(fly.state);
   fly.beginCarry = function () { hop = null; fly.perchY = null; fly.onPillow = false; setState('carried'); fly.events.push('carry'); };
   fly.endCarry = function (pos) {
     root.position.copy(pos);
@@ -509,9 +560,10 @@ FP.createFly = function (scene, world) {
   };
 
   function spawnHearts(n) {
-    const hp = fly.headWorld(tmpD).add(new V(0, 0.55, 0));
+    const hp = fly.headWorld(tmpD);
+    hp.y += 0.55;
     for (let i = 0; i < n; i++) {
-      spawnSprite(heartTex, hp.clone().add(new V((Math.random() - 0.5) * 0.3, Math.random() * 0.2, (Math.random() - 0.5) * 0.3)),
+      spawnSprite(heartTex, tmpA.copy(hp).add(tmpB.set((Math.random() - 0.5) * 0.3, Math.random() * 0.2, (Math.random() - 0.5) * 0.3)),
         { size: 0.42 + Math.random() * 0.22, life: 1.7, rise: 1.15 });
     }
     fly.events.push('heart');
@@ -642,31 +694,31 @@ FP.createFly = function (scene, world) {
 
   const steer = new V(), fwd = new V();
   const nav = { dest: new V(1e9, 0, 0), best: Infinity, t: 0, path: null, idx: 0, detour: null, detourT: 0 };
+  // Food slices normally get walked around; if they wall off the goal he
+  // climbs over them instead (they are real surfaces his feet can use).
+  function replanPath(dest, skip) {
+    nav.list = world.obstacleList(skip);
+    let plan = planPath(root.position, dest, nav.list);
+    if (!plan.found) {
+      const over = world.obstacleList(Object.assign({}, skip, { food: true }));
+      const plan2 = planPath(root.position, dest, over);
+      if (plan2.found) { plan = plan2; nav.list = over; }
+    }
+    nav.path = plan.pts; nav.idx = 0;
+    nav.best = Infinity; nav.t = 0;
+  }
   function walkToward(dt, dest, speed, skip) {
     tmpA.copy(dest).sub(root.position); tmpA.y = 0;
     const realDist = tmpA.length();
     if (realDist < 0.18) { nav.path = null; nav.detour = null; return true; }
-    // Food slices normally get walked around; if they wall off the goal he
-    // climbs over them instead (they are real surfaces his feet can use).
-    const replan = () => {
-      nav.list = world.obstacleList(skip);
-      let plan = planPath(root.position, dest, nav.list);
-      if (!plan.found) {
-        const over = world.obstacleList(Object.assign({}, skip, { food: true }));
-        const plan2 = planPath(root.position, dest, over);
-        if (plan2.found) { plan = plan2; nav.list = over; }
-      }
-      nav.path = plan.pts; nav.idx = 0;
-      nav.best = Infinity; nav.t = 0;
-    };
     if (Math.hypot(nav.dest.x - dest.x, nav.dest.z - dest.z) > 0.5 || !nav.list) {
-      nav.dest.copy(dest); nav.detour = null; replan();
+      nav.dest.copy(dest); nav.detour = null; replanPath(dest, skip);
     }
     const list = nav.list;
     if (realDist < nav.best - 0.08) { nav.best = realDist; nav.t = 0; } else nav.t += dt;
     if (nav.t > 1.6 && !nav.detour) {
       // still not getting closer: replan, and if even that fails, wander off a bit
-      replan();
+      replanPath(dest, skip);
       if (!nav.path) {
         const a = Math.random() * Math.PI * 2, r = 1.5 + Math.random() * 1.5;
         nav.detour = clearNear(new V(root.position.x + Math.cos(a) * r, 0, root.position.z + Math.sin(a) * r));
@@ -676,7 +728,7 @@ FP.createFly = function (scene, world) {
     let goal = dest;
     if (nav.detour) {
       nav.detourT -= dt;
-      if (nav.detourT <= 0 || Math.hypot(nav.detour.x - root.position.x, nav.detour.z - root.position.z) < 0.3) { nav.detour = null; replan(); }
+      if (nav.detourT <= 0 || Math.hypot(nav.detour.x - root.position.x, nav.detour.z - root.position.z) < 0.3) { nav.detour = null; replanPath(dest, skip); }
       else goal = nav.detour;
     } else if (nav.path && nav.idx < nav.path.length) {
       while (nav.idx < nav.path.length - 1 &&
@@ -810,18 +862,20 @@ FP.createFly = function (scene, world) {
   }
 
   const hopTo = new V();
+  const footY = {}, poseEuler = new THREE.Euler(), shadowOpts = { maxY: 0 };
+  const airOpts = { maxY: 0 }, airCols = [];
   // ---------- main update ----------
   fly.update = function (dt, t, io) {
     dt = Math.min(dt, 0.05);
     fly.stateT += dt;
     const S = fly.state;
-    const grounded = !['fly', 'land', 'carried', 'hop'].includes(S);
+    const grounded = !AIRBORNE.has(S);
 
     // needs drift
     if (S !== 'nap') {
-      fly.needs.hunger = Math.min(1, fly.needs.hunger + dt / (FP.fast ? 30 : 260));
-      fly.needs.thirst = Math.min(1, fly.needs.thirst + dt / (FP.fast ? 40 : 330));
-      fly.needs.energy = Math.max(0, fly.needs.energy - dt / (FP.fast ? 50 : 430));
+      fly.needs.hunger = Math.min(1, fly.needs.hunger + dt / (flags.fast ? 30 : 260));
+      fly.needs.thirst = Math.min(1, fly.needs.thirst + dt / (flags.fast ? 40 : 330));
+      fly.needs.energy = Math.max(0, fly.needs.energy - dt / (flags.fast ? 50 : 430));
     }
     fly.stress = Math.max(0, fly.stress - dt * 0.35);
     curiousCooldown = Math.max(0, curiousCooldown - dt);
@@ -839,7 +893,7 @@ FP.createFly = function (scene, world) {
 
     // petting
     fly.petting = !!(io && io.petting && grounded && S !== 'nap');
-    if (fly.petting && S !== 'pet' && ['idle', 'wander', 'groom'].includes(S)) setState('pet');
+    if (fly.petting && S !== 'pet' && PETTABLE.has(S)) setState('pet');
     fly.pettingGlow = THREE.MathUtils.lerp(fly.pettingGlow, fly.petting ? 1 : 0, dt * 3);
 
     // ---- state machine ----
@@ -849,7 +903,7 @@ FP.createFly = function (scene, world) {
 
     switch (fly.state) {
       case 'idle': {
-        if (FP.freeze) break;
+        if (flags.freeze) break;
         if (fly.stateT > fly.stateDur) {
           if (fly.onPillow) { fly.onPillow = false; setState('fly'); break; }
           if (fly.perchY !== null) { setState('fly'); break; }  // leave rim/twig perch
@@ -994,11 +1048,11 @@ FP.createFly = function (scene, world) {
       case 'nap': {
         antennaRelax = 1;
         bodyLow = 0.16;
-        fly.needs.energy = Math.min(1, fly.needs.energy + dt / (FP.fast ? 6 : 26));
+        fly.needs.energy = Math.min(1, fly.needs.energy + dt / (flags.fast ? 6 : 26));
         zTimer -= dt;
         if (zTimer <= 0) {
           zTimer = 2.6 + Math.random() * 1.5;
-          spawnSprite(zTex, fly.headWorld(tmpD).add(new V(0.15, 0.5, 0)),
+          spawnSprite(zTexture(), fly.headWorld(tmpD).add(tmpB.set(0.15, 0.5, 0)),
             { size: 0.34, life: 2.6, rise: 0.55, sway: 0.5 });
         }
         if (fly.needs.energy > 0.92) {
@@ -1050,7 +1104,7 @@ FP.createFly = function (scene, world) {
         if (root.position.y > 9.6) flyVel.y -= dt * 10;
         if (flyVel.length() > 5.2) flyVel.setLength(5.2);
         root.position.addScaledVector(flyVel, dt);
-        airborneConstraints(0.9);
+        airborneConstraints(0.9, dt);
         root.rotation.y = lerpAngle(root.rotation.y, Math.atan2(flyVel.x, flyVel.z), Math.min(1, dt * 5));
         if (fly.stateT > 2.5 && fly.stress < 0.22) setState('land');
         break;
@@ -1080,7 +1134,7 @@ FP.createFly = function (scene, world) {
         tmpA.normalize();
         flyVel.lerp(tmpA.multiplyScalar(Math.min(4, d * 2.4 + 0.6)), Math.min(1, dt * 3));
         root.position.addScaledVector(flyVel, dt);
-        airborneConstraints(hd > 0.6 ? 0.7 : 0);
+        airborneConstraints(hd > 0.6 ? 0.7 : 0, dt);
         if (hd < 1.2 && landSpot.yaw !== null) root.rotation.y = lerpAngle(root.rotation.y, landSpot.yaw, Math.min(1, dt * 5));
         else if (hd > 0.3) root.rotation.y = lerpAngle(root.rotation.y, Math.atan2(flyVel.x, flyVel.z), Math.min(1, dt * 4));
         break;
@@ -1162,7 +1216,7 @@ FP.createFly = function (scene, world) {
     // terrain-following: pitch/roll/height from where the feet actually are
     let tPitch = 0, tRoll = 0, tLift = 0;
     if (!airborne) {
-      const fy = {};
+      const fy = footY;
       for (const leg of LEGS) fy[leg.key] = leg.swing >= 0 ? leg.to.y : leg.foot.y;
       const front = (fy.lf + fy.rf) / 2, hind = (fy.lh + fy.rh) / 2;
       const left = (fy.lf + fy.lm + fy.lh) / 3, right = (fy.rf + fy.rm + fy.rh) / 3;
@@ -1186,28 +1240,28 @@ FP.createFly = function (scene, world) {
       const latAccel = flyVel.x * Math.cos(root.rotation.y) - flyVel.z * Math.sin(root.rotation.y);
       roll += THREE.MathUtils.clamp(-latAccel * 0.09, -0.5, 0.5);
     }
-    qA.setFromEuler(new THREE.Euler(pitch, 0, roll));
+    qA.setFromEuler(poseEuler.set(pitch, 0, roll));
     body.quaternion.slerp(qA, Math.min(1, dt * 5));
 
     // head, antennae, proboscis
     parts.head.quaternion.copy(parts.head.userData.rest)
-      .multiply(qB.setFromAxisAngle(new V(1, 0, 0), wantHeadPitch + (wantGroom ? Math.sin(t * 6) * 0.05 : 0)));
+      .multiply(qB.setFromAxisAngle(AXIS_X, wantHeadPitch + (wantGroom ? Math.sin(t * 6) * 0.05 : 0)));
     wake.proboscis = THREE.MathUtils.lerp(wake.proboscis, wantProboscis, Math.min(1, dt * 5));
     parts.proboscis.quaternion.copy(parts.proboscis.userData.rest)
-      .multiply(qB.setFromAxisAngle(new V(1, 0, 0), wake.proboscis * 0.95));
+      .multiply(qB.setFromAxisAngle(AXIS_X, wake.proboscis * 0.95));
     const twitch = (Math.sin(t * 7.3) > 0.96 ? 0.25 : 0) * (napping ? 0 : 1);
     wake.antennaBack = THREE.MathUtils.lerp(wake.antennaBack, antennaRelax, Math.min(1, dt * 4));
-    for (const [nm, sgn] of [['antenna_l', 1], ['antenna_r', -1]]) {
+    for (const [nm, sgn] of ANTENNAE) {
       parts[nm].quaternion.copy(parts[nm].userData.rest)
-        .multiply(qB.setFromAxisAngle(new V(1, 0, 0), -wake.antennaBack * 0.5 + twitch * (sgn > 0 ? 1 : 0.6)));
+        .multiply(qB.setFromAxisAngle(AXIS_X, -wake.antennaBack * 0.5 + twitch * (sgn > 0 ? 1 : 0.6)));
     }
 
     // wings & halteres
-    const wingsOut = FP.wingsOverride != null ? FP.wingsOverride : (flying ? 1 : hopping ? 0.7 : 0);
+    const wingsOut = flags.wings != null ? flags.wings : (flying ? 1 : hopping ? 0.7 : 0);
     wake.wingSpread = THREE.MathUtils.lerp(wake.wingSpread, wingsOut, Math.min(1, dt * 8));
-    wake.flap = FP.flapOverride != null ? FP.flapOverride :
+    wake.flap = flags.flap != null ? flags.flap :
       (flying || hopping ? wake.flap + dt * 26 * Math.PI * 2 : 0);
-    for (const [nm, sgn] of [['wing_l', 1], ['wing_r', -1]]) {
+    for (const [nm, sgn] of WINGS) {
       const p = parts[nm];
       p.quaternion.copy(p.userData.rest);
       if (wake.wingSpread > 0.01) {
@@ -1215,20 +1269,20 @@ FP.createFly = function (scene, world) {
         // shallower downstroke so the wings sweep clear of the tucked legs
         const sf = Math.sin(wake.flap);
         const flap = (sf > 0 ? sf * 0.85 : sf * 0.38) * wake.wingSpread;
-        p.quaternion.multiply(qB.setFromAxisAngle(new V(0, 1, 0), -sgn * spread))
-                    .multiply(qC.setFromAxisAngle(new V(0, 0, 1), sgn * flap));
+        p.quaternion.multiply(qB.setFromAxisAngle(AXIS_Y, -sgn * spread))
+                    .multiply(qC.setFromAxisAngle(AXIS_Z, sgn * flap));
       } else if (napping) {
-        p.quaternion.multiply(qB.setFromAxisAngle(new V(1, 0, 0), 0.06));
+        p.quaternion.multiply(qB.setFromAxisAngle(AXIS_X, 0.06));
       }
     }
-    for (const [nm, sgn] of [['haltere_l', 1], ['haltere_r', -1]]) {
+    for (const [nm, sgn] of HALTERES) {
       parts[nm].quaternion.copy(parts[nm].userData.rest);
-      if (flying || hopping) parts[nm].quaternion.multiply(qB.setFromAxisAngle(new V(0, 0, 1), sgn * Math.sin(wake.flap + Math.PI) * 0.5));
+      if (flying || hopping) parts[nm].quaternion.multiply(qB.setFromAxisAngle(AXIS_Z, sgn * Math.sin(wake.flap + Math.PI) * 0.5));
     }
+    blurMat.opacity = wake.wingSpread * (0.16 + Math.abs(Math.sin(wake.flap * 0.5)) * 0.12);
     for (const b of blurs) {
-      b.material.opacity = wake.wingSpread * (0.16 + Math.abs(Math.sin(wake.flap * 0.5)) * 0.12);
       b.scale.y = 0.5 + Math.abs(Math.sin(wake.flap * 0.25)) * 0.3;
-      b.visible = b.material.opacity > 0.005;
+      b.visible = blurMat.opacity > 0.005;
     }
 
     // abdomen breathing: mostly dorsoventral, so the resting wings stay on top
@@ -1265,13 +1319,14 @@ FP.createFly = function (scene, world) {
       sp.mesh.position.x += Math.sin(sp.age * 3 + sp.phase) * sp.sway * dt;
       const k = sp.age / sp.life;
       sp.mesh.material.opacity = k < 0.15 ? k / 0.15 : Math.max(0, 1 - (k - 0.15) / 0.85);
-      if (sp.age > sp.life) { scene.remove(sp.mesh); sp.mesh.material.dispose(); sparkles.splice(i, 1); }
+      if (sp.age > sp.life) { sp.mesh.visible = false; sparkles.splice(i, 1); sparklePool.push(sp); }
     }
 
     // ---- neural activity ----
     const a = fly.activity;
     const cursorMotion = io ? Math.min(1, io.cursorSpeed / 9) * Math.max(0, 1 - io.cursorDist / 8) : 0;
-    const lerpA = (k, v) => { a[k] = THREE.MathUtils.lerp(a[k], Math.min(1, v), Math.min(1, dt * 4)); };
+    const kA = Math.min(1, dt * 4);
+    const lerpA = (k, v) => { a[k] += (Math.min(1, v) - a[k]) * kA; };
     const eating = Sn === 'eat', drinking = Sn === 'drink';
     const foodNear = targetFood && targetFood.mesh.position.distanceTo(root.position) < 4 ? 0.5 : 0;
     lerpA('optic', 0.22 + cursorMotion * 0.8 + (flying ? 0.5 : 0) + (Sn === 'curious' ? 0.3 : 0) - (napping ? 0.18 : 0));
@@ -1294,7 +1349,8 @@ FP.createFly = function (scene, world) {
 
     // blob shadow follows him, draped over the surface, fading with altitude
     {
-      const below = { maxY: root.position.y + 0.05 };
+      const below = shadowOpts;
+      below.maxY = root.position.y + 0.05;
       const gy = world.surfaceHeight(root.position.x, root.position.z, below);
       const alt = Math.max(0, root.position.y - gy);
       blobShadow.position.set(root.position.x, gy, root.position.z);
@@ -1335,18 +1391,28 @@ FP.createFly = function (scene, world) {
   }
 
   // keep a flying fly out of props, above the surface and inside the glass
-  function airborneConstraints(clearance) {
+  function airborneConstraints(clearance, dt) {
     const p = root.position;
-    const cols = columnsAt(p.y, 0.7).map(o => o.head && p.y > o.top - 1 ? Object.assign({}, o, { r: o.head }) : o);
-    if (cols.length) {
-      const before = tmpC.copy(p);
-      settleBody(cols);
-      if (before.distanceToSquared(p) > 1e-8) { flyVel.x *= 0.6; flyVel.z *= 0.6; }
+    // flower stems; above the stem top, the wider head is the obstacle
+    airCols.length = 0;
+    for (const o of world.obstacles) {
+      if (o.kind !== 'flower' || p.y >= o.top + 0.7) continue;
+      if (o.head && p.y > o.top - 1) { o.headCol = o.headCol || { x: o.x, z: o.z, r: o.head, top: o.top }; airCols.push(o.headCol); }
+      else airCols.push(o);
     }
-    const surfY = world.surfaceHeight(p.x, p.z, { maxY: p.y + 0.3 });
+    if (airCols.length) {
+      const before = tmpC.copy(p);
+      settleBody(airCols);
+      if (before.distanceToSquared(p) > 1e-8) { const k = Math.pow(0.6, dt * 60); flyVel.x *= k; flyVel.z *= k; }
+    }
+    airOpts.maxY = p.y + 0.3;
+    const surfY = world.surfaceHeight(p.x, p.z, airOpts);
     if (p.y < surfY + 0.05) p.y = surfY + 0.05;                    // never inside anything
     const floor = surfY + clearance;                              // ...and ease up to cruising height
-    if (p.y < floor) { p.y += (floor - p.y) * 0.25; if (flyVel.y < 0) flyVel.y *= 0.5; }
+    if (p.y < floor) {                                            // (rates are per 60 Hz frame)
+      p.y += (floor - p.y) * (1 - Math.pow(0.75, dt * 60));
+      if (flyVel.y < 0) flyVel.y *= Math.pow(0.5, dt * 60);
+    }
     // the bowl is a 12-unit sphere centred 4.5 up: hard stop just inside the
     // glass, and a softer nudge to keep his whole body clear of it
     if (p.y < W_RIM_Y) {
@@ -1362,4 +1428,4 @@ FP.createFly = function (scene, world) {
   const W_RIM_Y = world.rim.y - 0.05;
 
   return fly;
-};
+}

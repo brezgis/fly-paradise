@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build the static GitHub Pages bundle in dist/.
+"""Build the static deployable bundle in dist/.
 
-The WebGPU renderer is an ES module, so the deployable artifact is a small
-directory rather than the project's former single-file HTML build.
+The site is plain ES modules, so the build is a clean copy of exactly the
+files the page loads (dist/ is wiped first, so nothing stale survives).
 """
 
 import shutil
@@ -13,14 +13,17 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "dist"
 FILES = (
     "index.html",
-    "js/app.js",
-    "js/flymodel.data.js",
-    "js/brain.data.js",
+    "js/main.js",
+    "js/flags.js",
+    "js/gfx.js",
     "js/world.js",
     "js/fly.js",
-    "js/brain.js",
+    "js/flymodel.data.js",
     "js/interact.js",
-    "js/main.js",
+    "js/activity.js",
+    "js/connectome.js",
+    "js/brain.js",
+    "assets/brain.bin",
     "vendor/three.webgpu.min.js",
     "vendor/three.core.min.js",
     "vendor/OrbitControls.module.js",
@@ -29,19 +32,12 @@ FILES = (
     "vendor/FLYWIRE_DATA_LICENSE.md",
 )
 
-
-OUT.mkdir(parents=True, exist_ok=True)
+if OUT.exists():
+    shutil.rmtree(OUT)
 for relative in FILES:
-    source = ROOT / relative
     target = OUT / relative
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, target)
-
-# This exact path was produced by the pre-WebGPU builder. Keeping it beside
-# dist/index.html is misleading because it contains the old renderer/data.
-legacy = OUT / "fly_paradise.html"
-if legacy.exists():
-    legacy.unlink()
+    shutil.copy2(ROOT / relative, target)
 
 size = sum((OUT / relative).stat().st_size for relative in FILES)
 print(f"{OUT}/index.html + assets ({size / 1024 / 1024:.2f} MB)")

@@ -1,6 +1,6 @@
 # FlyWire data notice
 
-`js/brain.data.js` is derived from the published FlyWire FAFB v783 data
+`js/connectome.js` and `assets/brain.bin` are derived from the published FlyWire FAFB v783 data
 products downloaded from FlyWire Codex. Published FlyWire data is available
 under the Creative Commons Attribution-NonCommercial 4.0 International
 license (CC BY-NC 4.0):

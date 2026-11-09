@@ -1,8 +1,11 @@
 /* world.js — the terrarium: bowl, moss, water dish, flowers, food, pillow.
-   Exposes FP.buildWorld(scene) -> world object used by fly/interaction. */
-window.FP = window.FP || {};
+   buildWorld(scene) -> world object used by fly/interaction. */
+import * as THREE from 'three';
+import { canvasTexture, mergeGeometries, spriteCloud, softDot } from './gfx.js';
 
-FP.buildWorld = function (scene) {
+const { vec3, float, sin, time, uniform } = THREE.TSL;
+
+export function buildWorld(scene) {
   const W = {};
 
   // ---------- seeded noise ----------
@@ -75,17 +78,8 @@ FP.buildWorld = function (scene) {
   }
   W.groundHeight = terrainFn;               // replaced by the exact mesh sampler below
 
-  // ---------- canvas texture helper ----------
-  function canvasTex(w, h, draw, srgb = true) {
-    const c = document.createElement('canvas'); c.width = w; c.height = h;
-    draw(c.getContext('2d'), w, h);
-    const t = new THREE.CanvasTexture(c);
-    if (srgb) t.colorSpace = THREE.SRGBColorSpace;
-    return t;
-  }
-
   // ---------- wooden slab ----------
-  const woodTex = canvasTex(512, 512, (g, w, h) => {
+  const woodTex = canvasTexture(512, 512, (g, w, h) => {
     g.fillStyle = '#8a6647'; g.fillRect(0, 0, w, h);
     for (let r = 8; r < 360; r += 7 + rng() * 16) {
       g.strokeStyle = `rgba(${70 + rng() * 30 | 0},${48 + rng() * 20 | 0},${30 + rng() * 12 | 0},${0.16 + rng() * 0.22})`;
@@ -105,7 +99,7 @@ FP.buildWorld = function (scene) {
   scene.add(slab);
 
   // ---------- soil cross-section (seen through the glass) ----------
-  const soilTex = canvasTex(512, 128, (g, w, h) => {
+  const soilTex = canvasTexture(512, 128, (g, w, h) => {
     g.fillStyle = '#453221'; g.fillRect(0, 0, w, h);
     g.fillStyle = '#3a2a1b'; g.fillRect(0, h * 0.55, w, h * 0.45);
     for (let i = 0; i < 150; i++) {                       // buried grit
@@ -116,6 +110,7 @@ FP.buildWorld = function (scene) {
     }
   });
   soilTex.wrapS = THREE.RepeatWrapping; soilTex.repeat.x = 3;
+  soilTex.needsUpdate = true;
   const soilWall = new THREE.Mesh(
     new THREE.CylinderGeometry(10.92, 10.6, SOIL_DEPTH, 48, 1, true),
     new THREE.MeshPhongMaterial({ map: soilTex, shininess: 4 }));
@@ -340,19 +335,30 @@ FP.buildWorld = function (scene) {
   }
 
   // ripples (spawned when he drinks / food lands)
+  // a small fixed pool of rings, recycled oldest-first
   const ripples = [];
-  const rippleMat = new THREE.MeshBasicMaterial({ color: 0xdfeef5, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false });
+  {
+    const geo = new THREE.RingGeometry(0.96, 1.0, 26);
+    geo.rotateX(-Math.PI / 2);
+    for (let i = 0; i < 8; i++) {
+      const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+        color: 0xdfeef5, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false }));
+      mesh.visible = false;
+      scene.add(mesh);
+      ripples.push({ mesh, age: 1, maxR: 1 });
+    }
+  }
   W.spawnRipple = function (x, z) {
     // keep the centre on the water and never let a ring grow past the wall
     let dx = x - DISH.x, dz = z - DISH.z, d = Math.hypot(dx, dz);
     const maxD = DISH.waterR - 0.3;
     if (d > maxD) { dx *= maxD / d; dz *= maxD / d; d = maxD; }
-    const ring = new THREE.Mesh(new THREE.RingGeometry(0.96, 1.0, 26), rippleMat.clone());
-    ring.rotation.x = -Math.PI / 2;
-    ring.position.set(DISH.x + dx, DISH.waterWorldY + 0.012, DISH.z + dz);
-    ring.scale.setScalar(0.12);
-    scene.add(ring);
-    ripples.push({ mesh: ring, age: 0, maxR: Math.max(0.25, 2.62 - d) });
+    let r = ripples[0];
+    for (const q of ripples) if (q.age > r.age) r = q;
+    r.age = 0; r.maxR = Math.max(0.25, 2.62 - d);
+    r.mesh.position.set(DISH.x + dx, DISH.waterWorldY + 0.012, DISH.z + dz);
+    r.mesh.scale.setScalar(0.12);
+    r.mesh.visible = true;
   };
 
   // ---------- pillow ----------
@@ -402,7 +408,14 @@ FP.buildWorld = function (scene) {
   W.obstacles = obstacles;
 
   // ---------- flowers ----------
+  // Each flower is two meshes: a merged stem + leaf, and a swaying head whose
+  // core and petals share one vertex-coloured geometry.
   const flowerHeads = [];
+  const stemMat = new THREE.MeshPhongMaterial({ color: 0x5d7d43, shininess: 8 });
+  const headMat = new THREE.MeshPhongMaterial({ vertexColors: true, shininess: 14, side: THREE.DoubleSide });
+  const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _e = new THREE.Euler(), _p = new THREE.Vector3(), _s = new THREE.Vector3();
+  const xform = (px, py, pz, ex, ey, ez, sx, sy, sz) =>
+    _m.clone().compose(_p.set(px, py, pz), _q.setFromEuler(_e.set(ex, ey, ez)), _s.set(sx, sy, sz));
   function flower(x, z, petalColor, coreColor, height, petals) {
     const g = new THREE.Group();
     const y0 = W.groundHeight(x, z);
@@ -410,31 +423,21 @@ FP.buildWorld = function (scene) {
     const curve = new THREE.CatmullRomCurve3([
       new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.12, height * 0.5, 0.06),
       new THREE.Vector3(-0.05, height, 0.02)]);
-    const stem = new THREE.Mesh(new THREE.TubeGeometry(curve, 8, 0.055, 6),
-      new THREE.MeshPhongMaterial({ color: 0x5d7d43, shininess: 8 }));
+    const stem = new THREE.Mesh(mergeGeometries([
+      { geometry: new THREE.TubeGeometry(curve, 8, 0.055, 6) },
+      { geometry: new THREE.SphereGeometry(0.22, 8, 6), matrix: xform(0.2, height * 0.4, 0.1, 0, 0, -0.4, 1.6, 0.25, 0.8) },
+    ]), stemMat);
     stem.castShadow = true;
     g.add(stem);
-    const leaf = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 6),
-      stem.material);
-    leaf.scale.set(1.6, 0.25, 0.8); leaf.position.set(0.2, height * 0.4, 0.1);
-    leaf.rotation.z = -0.4;
-    g.add(leaf);
-    const head = new THREE.Group();
-    head.position.copy(curve.getPoint(1));
-    const core = new THREE.Mesh(new THREE.SphereGeometry(0.21, 12, 10),
-      new THREE.MeshPhongMaterial({ color: coreColor, shininess: 25 }));
-    core.scale.y = 0.7; core.castShadow = true;
-    head.add(core);
-    const petalMat = new THREE.MeshPhongMaterial({ color: petalColor, shininess: 12, side: THREE.DoubleSide });
+    const headParts = [{ geometry: new THREE.SphereGeometry(0.21, 12, 10), matrix: xform(0, 0, 0, 0, 0, 0, 1, 0.7, 1), color: coreColor }];
+    const petal = new THREE.SphereGeometry(0.2, 8, 6);
     for (let i = 0; i < petals; i++) {
-      const p = new THREE.Mesh(new THREE.SphereGeometry(0.2, 8, 6), petalMat);
-      p.scale.set(1, 0.18, 0.44);
       const a = (i / petals) * Math.PI * 2;
-      p.position.set(Math.cos(a) * 0.33, 0.02, Math.sin(a) * 0.33);
-      p.rotation.y = -a; p.rotation.z = 0.12;
-      p.castShadow = true;
-      head.add(p);
+      headParts.push({ geometry: petal, matrix: xform(Math.cos(a) * 0.33, 0.02, Math.sin(a) * 0.33, 0, -a, 0.12, 1, 0.18, 0.44), color: petalColor });
     }
+    const head = new THREE.Mesh(mergeGeometries(headParts), headMat);
+    head.castShadow = true;
+    head.position.copy(curve.getPoint(1));
     head.rotation.set((rng() - 0.5) * 0.5, rng() * 6.3, (rng() - 0.5) * 0.5);
     g.add(head);
     flowerHeads.push({ head, phase: rng() * 6.3, base: head.rotation.z });
@@ -449,27 +452,26 @@ FP.buildWorld = function (scene) {
   W.flower = flower(1.8, -5.8, 0xf5e6ba, 0xc98a2d, 3.8, 10);
 
   // ---------- mushrooms ----------
+  const stalkMat = new THREE.MeshPhongMaterial({ color: 0xe8ddc8, shininess: 6 });
+  const capMat = new THREE.MeshPhongMaterial({ color: 0xb56b48, shininess: 18 });
   function mushroom(x, z, s) {
     const g = new THREE.Group();
     g.position.set(x, W.groundHeight(x, z), z);
-    const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.13 * s, 0.2 * s, 0.72 * s, 10),
-      new THREE.MeshPhongMaterial({ color: 0xe8ddc8, shininess: 6 }));
-    stalk.position.y = 0.36 * s; stalk.castShadow = true;
+    const stalkParts = [{ geometry: new THREE.CylinderGeometry(0.13 * s, 0.2 * s, 0.72 * s, 10), matrix: xform(0, 0.36 * s, 0, 0, 0, 0, 1, 1, 1) }];
+    const dot = new THREE.SphereGeometry(0.05 * s, 6, 5);
+    for (let i = 0; i < 4; i++) {
+      const a = rng() * 6.3, r = rng() * 0.28 * s;
+      stalkParts.push({ geometry: dot, matrix: xform(Math.cos(a) * r, 0.74 * s + 0.12 * s * (1 - r / (0.4 * s)), Math.sin(a) * r, 0, 0, 0, 1, 0.5, 1) });
+    }
+    const stalk = new THREE.Mesh(mergeGeometries(stalkParts), stalkMat);
+    stalk.castShadow = true;
     g.add(stalk);
-    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.4 * s, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55),
-      new THREE.MeshPhongMaterial({ color: 0xb56b48, shininess: 18 }));
+    const cap = new THREE.Mesh(new THREE.SphereGeometry(0.4 * s, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55), capMat);
     cap.position.y = 0.62 * s; cap.scale.y = 0.75; cap.castShadow = true;
     g.add(cap);
     addBlob(new THREE.Matrix4().compose(new THREE.Vector3(x, g.position.y + 0.62 * s, z),
       new THREE.Quaternion(), new THREE.Vector3(1, 0.75, 1)), 0.4 * s);
     obstacles.push({ x, z, r: 0.42 * s, top: g.position.y + 0.92 * s, kind: 'mushroom' });
-    for (let i = 0; i < 4; i++) {
-      const dot = new THREE.Mesh(new THREE.SphereGeometry(0.05 * s, 6, 5), stalk.material);
-      const a = rng() * 6.3, r = rng() * 0.28 * s;
-      dot.position.set(Math.cos(a) * r, 0.74 * s + 0.12 * s * (1 - r / (0.4 * s)), Math.sin(a) * r);
-      dot.scale.y = 0.5;
-      g.add(dot);
-    }
     scene.add(g);
   }
   mushroom(-6.8, 1.2, 1.0);
@@ -530,7 +532,7 @@ FP.buildWorld = function (scene) {
     }
     return pts;
   }
-  const cucTop = canvasTex(256, 256, (g, w, h) => {
+  const cucTop = canvasTexture(256, 256, (g, w, h) => {
     g.fillStyle = '#c4d8a4'; g.beginPath(); g.arc(128, 128, 128, 0, 6.3); g.fill();
     g.fillStyle = '#b8d093'; g.beginPath(); g.arc(128, 128, 108, 0, 6.3); g.fill();
     g.fillStyle = '#cfe0b4'; g.beginPath(); g.arc(128, 128, 70, 0, 6.3); g.fill();
@@ -553,7 +555,7 @@ FP.buildWorld = function (scene) {
   }
   cucumber(-0.9, 1.6, 0.7);
   cucumber(-2.9, 0.2, 2.3);
-  const carTop = canvasTex(128, 128, (g) => {
+  const carTop = canvasTexture(128, 128, (g) => {
     g.fillStyle = '#e07b39'; g.beginPath(); g.arc(64, 64, 64, 0, 6.3); g.fill();
     g.fillStyle = '#eb9451'; g.beginPath(); g.arc(64, 64, 40, 0, 6.3); g.fill();
     g.fillStyle = '#f2ab68'; g.beginPath(); g.arc(64, 64, 18, 0, 6.3); g.fill();
@@ -751,6 +753,7 @@ FP.buildWorld = function (scene) {
     const toDish = () => Math.hypot(p.x - DISH.x, p.z - DISH.z);
     let dd = toDish();
     food.inWater = dd < DISH.r * 0.72;
+    if (!food.inWater) food.lastRipple = null;
     if (food.inWater) {
       const lim = Math.max(0.1, DISH.waterR - food.radius - 0.05);
       if (dd > lim) { p.x = DISH.x + (p.x - DISH.x) * lim / dd; p.z = DISH.z + (p.z - DISH.z) * lim / dd; }
@@ -768,7 +771,12 @@ FP.buildWorld = function (scene) {
     if (food.inWater) {
       food.mesh.quaternion.copy(yawQ);
       p.y = DISH.waterWorldY + 0.06 - food.height / 2;
-      W.spawnRipple(p.x, p.z);
+      // a ring each time it has moved a little way through the water
+      const lr = food.lastRipple;
+      if (!lr || Math.hypot(p.x - lr.x, p.z - lr.z) > 0.3) {
+        W.spawnRipple(p.x, p.z);
+        food.lastRipple = { x: p.x, z: p.z };
+      }
     } else {
       // fit a plane to whatever is underneath, then lift until nothing pokes through
       const pts = footprint(food);
@@ -808,24 +816,27 @@ FP.buildWorld = function (scene) {
   rim.rotation.x = Math.PI / 2; rim.position.y = W.rim.y;
   scene.add(rim);
 
-  // ---------- dust motes ----------
+  // ---------- dust motes (one instanced draw) ----------
+  // Tiny, slow-drifting specks that only now and then catch the light;
+  // they fade out in the neural view, where drifting dots read as insects.
   const MOTES = 70;
-  const moteGeo = new THREE.BufferGeometry();
-  const motePos = new Float32Array(MOTES * 3);
+  const moteAttr = new THREE.InstancedBufferAttribute(new Float32Array(MOTES * 4), 4);   // xyz + glint phase
+  moteAttr.setUsage(THREE.DynamicDrawUsage);
+  const motePos = moteAttr.array;
   const moteSeed = [];
   for (let i = 0; i < MOTES; i++) {
-    moteSeed.push({ a: rng() * 6.3, r: 1 + rng() * 7, y: 0.5 + rng() * 9.5, s: 0.1 + rng() * 0.4, p: rng() * 6.3 });
+    moteSeed.push({ x: (rng() - 0.5) * 13, z: (rng() - 0.5) * 13, y: 0.8 + rng() * 9, s: 0.05 + rng() * 0.12, p: rng() * 6.3 });
+    motePos[i * 4 + 3] = rng() * 6.3;
   }
-  moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
-  const motes = new THREE.Points(moteGeo, new THREE.PointsMaterial({
-    map: canvasTex(32, 32, (g) => {
-      const gr = g.createRadialGradient(16, 16, 1, 16, 16, 15);
-      gr.addColorStop(0, 'rgba(255,250,230,1)'); gr.addColorStop(1, 'rgba(255,250,230,0)');
-      g.fillStyle = gr; g.fillRect(0, 0, 32, 32);
-    }, false),
-    size: 0.16, transparent: true, opacity: 0.5, depthWrite: false,
-    blending: THREE.AdditiveBlending, sizeAttenuation: true }));
-  scene.add(motes);
+  const dustFade = uniform(1);
+  const motes = spriteCloud(moteAttr, { dynamic: true });
+  const glint = sin(time.mul(0.9).add(motes.node.w)).mul(0.5).add(0.5).pow(8);   // brief catches of light
+  motes.material.colorNode = vec3(1, 0.98, 0.9);
+  motes.material.opacityNode = softDot(1.6).mul(glint.mul(0.75).add(0.1)).mul(dustFade);
+  motes.material.sizeNode = float(0.05);
+  scene.add(motes.sprite);
+  let dustTarget = 1;
+  W.setDust = (visible) => { dustTarget = visible ? 1 : 0; };
 
   // ---------- decals that lie on surfaces ----------
   // A flat geometry in the XZ plane (mesh: yaw + uniform scale only) is
@@ -852,9 +863,10 @@ FP.buildWorld = function (scene) {
   // through his body and legs.
   const bendM = new THREE.Matrix4(), bendQ = new THREE.Quaternion(), bendAxis = new THREE.Vector3();
   const bendP = new THREE.Vector3(), bendQ2 = new THREE.Quaternion();
+  const seen = new Set();
   function bendGrass(fly) {
     let dirty = false;
-    const seen = new Set();
+    seen.clear();
     if (fly) {
       const ax = fly.x + fly.fx * 0.25, az = fly.z + fly.fz * 0.25;      // head end
       const bx = fly.x - fly.fx * 1.1, bz = fly.z - fly.fz * 1.1;        // abdomen tip
@@ -900,24 +912,26 @@ FP.buildWorld = function (scene) {
     for (const f of flowerHeads) {
       f.head.rotation.z = f.base + Math.sin(t * 0.7 + f.phase) * 0.045;
     }
-    for (let i = ripples.length - 1; i >= 0; i--) {
-      const r = ripples[i]; r.age += dt;
+    for (const r of ripples) {
+      if (!r.mesh.visible) continue;
+      r.age += dt;
       const rr = Math.min(r.maxR, 0.12 + r.age * 1.7);
       r.mesh.scale.setScalar(rr);
       r.mesh.material.opacity = Math.max(0, 0.5 - r.age * 0.55) * Math.min(1, (r.maxR - rr) / 0.25 + 0.05);
-      if (r.age > 1) { scene.remove(r.mesh); r.mesh.geometry.dispose(); r.mesh.material.dispose(); ripples.splice(i, 1); }
+      if (r.age > 1) r.mesh.visible = false;
     }
-    if (!reduceMotion) {
-      for (let i = 0; i < MOTES; i++) {
+    dustFade.value += (dustTarget - dustFade.value) * Math.min(1, dt * 2.5);
+    motes.sprite.visible = dustFade.value > 0.01;
+    if (!reduceMotion && motes.sprite.visible) {
+      for (let i = 0; i < MOTES; i++) {   // a lazy wander, not an orbit
         const s = moteSeed[i];
-        const a = s.a + t * 0.03 * (i % 2 ? 1 : -1);
-        motePos[i * 3] = Math.cos(a) * s.r + Math.sin(t * s.s + s.p) * 0.5;
-        motePos[i * 3 + 1] = s.y + Math.sin(t * 0.11 + s.p * 2) * 0.8;
-        motePos[i * 3 + 2] = Math.sin(a) * s.r + Math.cos(t * s.s * 0.8 + s.p) * 0.5;
+        motePos[i * 4] = s.x + Math.sin(t * s.s + s.p) * 0.6;
+        motePos[i * 4 + 1] = s.y + Math.sin(t * s.s * 0.7 + s.p * 2) * 0.4;
+        motePos[i * 4 + 2] = s.z + Math.cos(t * s.s * 0.8 + s.p) * 0.6;
       }
-      moteGeo.attributes.position.needsUpdate = true;
+      moteAttr.needsUpdate = true;
     }
   };
 
   return W;
-};
+}
