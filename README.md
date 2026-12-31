@@ -1,33 +1,62 @@
-# Fly Paradise 🪰
+# Fly Paradise
 
-A little browser terrarium for one fruit fly — **Mel** (*Drosophila melanogaster*) — built for static hosting with WebGPU.
+This is a little browser terrarium for one fruit fly. His name is **Mel** (*Drosophila melanogaster*), and he has
+the body of a real scanned fly and the wiring diagram of a real fly brain.
 
-![The terrarium](screenshots/terrarium.png)
+**Visit him at [fly.brezgis.com](https://fly.brezgis.com).**
 
-Mel's body is the [NeuroMechFly v2](https://github.com/NeLy-EPFL/flygym) articulated body model (Apache-2.0), built from a micro-CT scan of an adult female fly and baked into compact quantized geometry. The original cozy terrarium, procedural tripod gait, leg IK, grooming, drinking, eating, sleeping, trust, petting, and carrying interactions are preserved.
+![The camera flying into the terrarium to find Mel walking among the pebbles](screenshots/demo.webp)
 
-| He likes being petted | The neural view |
-| --- | --- |
-| ![Petting Mel](screenshots/petting.png) | ![Neural view](screenshots/neural.png) |
+| | |
+|---|---|
+| ![Mel being petted while hearts float up](screenshots/petting.webp)<br>He likes being petted slowly. | ![Mel eating beside a slice of cucumber](screenshots/snack.webp)<br>He snacks on cucumber when he is peckish. |
+| ![Mel asleep on a round pink pillow](screenshots/nap.webp)<br>He naps on his own pillow. | ![The neural view, with a brain of thousands of neurons glowing above the terrarium](screenshots/brain.webp)<br>Press `N` to see his brain light up above him. |
 
-Press **N** for the FlyWire view. It draws all **139,255 proofread neuron representative locations** from the public [FlyWire Codex FAFB v783 dataset](https://codex.flywire.ai/api/download?dataset=fafb), plus the 20,830 measured connections with at least 100 synapses. Every connection with at least five synapses contributes to the region-to-region activity model.
+People were doing crazy stuff to this fly online, so this is a nice home for him. He walks, grooms, eats,
+drinks, naps, and slowly learns to trust you.
 
-This is faithful at the dataset/graph level, but intentionally not a full scientific simulator: the static site does not ship multi-gigabyte neuron skeletons, and its animated activity is a connectome-constrained behavioral visualization—not recorded firing data or a biological whole-brain emulation. The implementation follows the published [FlyWire whole-brain connectome](https://www.nature.com/articles/s41586-024-07558-y) while retaining the original hologram aesthetic.
+## Caring for Mel
 
-The projection from Mel is a real 3D cone aligned from his current head position to the brain, so it remains attached while he moves and while the camera changes depth.
+| What you want | How |
+|---|---|
+| look around | drag the empty air, use the arrow keys, or scroll to zoom |
+| say hello | bring the cursor near him slowly, because sudden movement reads as a swat |
+| pet him | hover close and stroke in slow, small circles (on a phone, stroke beside him with a fingertip) |
+| pick him up | once he trusts you, press and hold on him, keep still, then carry him gently |
+| feed him | drag the cucumber or carrot, and when he is peckish he will find it |
+| see his brain | press `N` |
+| read the field guide | press `?` |
+
+## What is real
+
+**The body** is the [NeuroMechFly v2](https://github.com/NeLy-EPFL/flygym) articulated model, built from a
+micro-CT scan of an adult female fly.
+
+**The brain** comes from the public [FlyWire Codex FAFB v783 dataset](https://codex.flywire.ai/api/download?dataset=fafb).
+The neural view draws a representative location for each of its **139,255 proofread neurons**, plus the 20,830
+connections with at least 100 synapses. Every connection with at least five synapses contributes to a
+region-to-region activity model, which follows what Mel is doing.
+
+This is faithful to the dataset at the level of the graph, but it is not a scientific simulator. The activity
+you see is a visualization constrained by the connectome. It is not recorded firing data, and it is not an
+emulation of a whole brain.
 
 ## Run it
 
-ES modules require HTTP rather than opening `index.html` directly:
+It is a static site with no build step, but ES modules need a server.
 
 ```sh
+git clone https://github.com/brezgis/fly-paradise.git
+cd fly-paradise
 python3 -m http.server 8000
-# then open http://localhost:8000
+# open http://localhost:8000
 ```
 
-Three.js r185 uses `WebGPURenderer`; browsers without WebGPU use its WebGL 2 fallback. No server code is required. The terrarium draws as soon as the ~1.4 MB of scripts arrive; the 1.1 MB connectome (`assets/brain.bin`) is fetched in the background after the first frame (or on the first press of **N**), so the neural view never delays startup.
+Three.js uses WebGPU where the browser has it and falls back to WebGL 2 where it doesn't. The terrarium draws as
+soon as about 1.4 MB of scripts arrive, and the 1.1 MB connectome loads in the background after the first frame.
 
-## Performance notes
+<details>
+<summary>Performance notes</summary>
 
 - Mel's 36-part NeuroMechFly body is a single skinned mesh (each part is a rigid bone) plus one for the wings: 2 draw calls instead of 36.
 - All 139,255 neurons are one instanced sprite draw; the 20,830 connections are one line draw. Per-region colour, size and glow live in small uniform arrays, so activity changes never touch the big buffers. (`THREE.Points` ignores point size under WebGPU, so the neurons used to be 1-pixel specks.)
@@ -36,38 +65,33 @@ Three.js r185 uses `WebGPURenderer`; browsers without WebGPU use its WebGL 2 fal
 - Pixel ratio is native up to 2×; if the median frame drops below 45 fps it steps down by 0.25 (never below 1). `?dpr=N` pins it.
 - Animation is time-based throughout (including orbit damping and cursor-speed smoothing), so 60 Hz and 120 Hz displays feel the same.
 
-## Controls
+</details>
 
-- **Look around** — drag the empty air, arrow keys, scroll to zoom
-- **Say hello** — bring the cursor near him slowly; sudden movement reads as a swat
-- **Pet him** — hover close and stroke in slow, small circles (on a phone: stroke beside him with a fingertip)
-- **Pick him up** — once he trusts you, press and hold on him (keep still), then carry him gently
-- **Feed him** — drag the cucumber or carrot; when he's peckish he'll find it
-- **N** — neural view · **?** — field guide
+<details>
+<summary>Rebuilding the brain and the body</summary>
 
-## GitHub Pages
-
-The repository root is already a deployable static site. In the repository's Pages settings, choose **Deploy from a branch**, select the desired branch, and use `/ (root)` as the folder.
-
-To make a clean deployment directory for another static host:
-
-```sh
-python3 tools/build.py
-# deploy dist/; its entry point is dist/index.html
-```
-
-## Regenerating the FlyWire overview
-
-The checked-in `js/connectome.js` (region graph and metadata, loaded at startup) and `assets/brain.bin` (quantized neuron and edge positions, loaded on demand) are a compact, deterministic derivative of pinned public Codex v783 exports. Published FlyWire data is [CC BY-NC 4.0](https://edit.flywire.ai/principles.html), so the connectome-derived layer is non-commercial and requires attribution; see `vendor/FLYWIRE_DATA_LICENSE.md`. Rebuild it with:
+`js/connectome.js` and `assets/brain.bin` are a compact, deterministic derivative of pinned public Codex v783
+exports. The download helper verifies SHA-256 checksums, and the raw files are about 77 MB.
 
 ```sh
 python3 tools/fetch_brain.py data/flywire-v783
 python3 tools/bake_brain.py data/flywire-v783
 ```
 
-The download helper verifies SHA-256 checksums. Raw downloads are about 77 MB and are not needed by the deployed site.
+For the body, fetch flygym's simplified meshes and legacy MJCF into a work directory first.
 
-## Layout
+```sh
+python3 -m venv venv
+venv/bin/pip install numpy trimesh fast-simplification
+venv/bin/python tools/bake_fly.py <work_dir> js/flymodel.data.js
+```
+
+GitHub Pages serves the repository root. `python3 tools/build.py` makes a clean `dist/` for any other static host.
+
+</details>
+
+<details>
+<summary>File layout and debug URL parameters</summary>
 
 ```text
 index.html                  page, HUD, styles, import map, module preloads
@@ -90,23 +114,18 @@ tools/build.py              assembles the static dist/ tree
 tools/shot.sh               HTTP-based headless visual check
 ```
 
-## Regenerating the fly model
-
-```sh
-# Fetch flygym's simplified meshes + legacy MJCF into a work directory, then:
-python3 -m venv venv
-venv/bin/pip install numpy trimesh fast-simplification
-venv/bin/python tools/bake_fly.py <work_dir> js/flymodel.data.js
-```
-
-## Debug URL parameters
-
 `?fast=1` speeds up hunger/thirst/sleep · `?neural=1` starts in neural view · `?dpr=2` pins the pixel ratio · `?state=groom|fly|nap|eat|drink` forces a behavior · `?cam=front|close|top|fly|neural|meltop` selects a camera preset · `?freeze=1` holds Mel still · `?wings=1&flap=0` debugs wing poses · `?pet=1` simulates petting · `?shot=1` hides hints · `?webgl=1` forces the WebGL 2 fallback renderer.
 
-## Credits
+</details>
+
+## Credits and licences
+
+The code is [MIT licensed](LICENSE).
 
 - Body model: [NeLy-EPFL/flygym](https://github.com/NeLy-EPFL/flygym) (NeuroMechFly v2), Apache-2.0. See `vendor/FLYGYM_LICENSE`.
 - Connectome data: [FlyWire Codex FAFB v783](https://codex.flywire.ai/api/download?dataset=fafb); see the [FlyWire publication](https://www.nature.com/articles/s41586-024-07558-y).
 - Renderer: Three.js r185, MIT. See `vendor/THREE_LICENSE`.
+- Published FlyWire data is [CC BY-NC 4.0](https://edit.flywire.ai/principles.html), so the layer derived from the
+  connectome is non-commercial and requires attribution. See `vendor/FLYWIRE_DATA_LICENSE.md`.
 
 No flies were swatted.
