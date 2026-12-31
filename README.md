@@ -1,3 +1,5 @@
+<div align="center">
+
 # Fly Paradise
 
 This is a little browser terrarium for one fruit fly. His name is **Mel** (*Drosophila melanogaster*), and he has
@@ -5,12 +7,44 @@ the body of a real scanned fly and the wiring diagram of a real fly brain.
 
 **Visit him at [fly.brezgis.com](https://fly.brezgis.com).**
 
-![The camera flying into the terrarium to find Mel walking among the pebbles](screenshots/demo.webp)
+<img src="screenshots/demo.webp" alt="The camera flying into the terrarium to find Mel walking among the pebbles" width="100%">
 
-| | |
-|---|---|
-| ![Mel being petted while hearts float up](screenshots/petting.webp)<br>He likes being petted slowly. | ![Mel eating beside a slice of cucumber](screenshots/snack.webp)<br>He snacks on cucumber when he is peckish. |
-| ![Mel asleep on a round pink pillow](screenshots/nap.webp)<br>He naps on his own pillow. | ![The neural view, with a brain of thousands of neurons glowing above the terrarium](screenshots/brain.webp)<br>Press `N` to see his brain light up above him. |
+</div>
+
+<table>
+<tr>
+<td width="50%" align="center" valign="top">
+
+<img src="screenshots/petting.webp" alt="Mel being petted while hearts float up" width="100%">
+
+He likes being petted slowly.
+
+</td>
+<td width="50%" align="center" valign="top">
+
+<img src="screenshots/snack.webp" alt="Mel eating beside a slice of cucumber" width="100%">
+
+He snacks on cucumber when he is peckish.
+
+</td>
+</tr>
+<tr>
+<td width="50%" align="center" valign="top">
+
+<img src="screenshots/nap.webp" alt="Mel asleep on a round pink pillow" width="100%">
+
+He naps on his own pillow.
+
+</td>
+<td width="50%" align="center" valign="top">
+
+<img src="screenshots/brain.webp" alt="The neural view, with a brain of thousands of neurons glowing above the terrarium" width="100%">
+
+Press `N` to see his brain light up above him.
+
+</td>
+</tr>
+</table>
 
 People were doing crazy stuff to this fly online, so this is a nice home for him. He walks, grooms, eats,
 drinks, naps, and slowly learns to trust you.
